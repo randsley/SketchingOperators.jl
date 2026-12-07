@@ -1,1 +1,154 @@
-# Abstract sketch interface: AbstractSketch, sketch dimensions, apply (S*A, A*S') and in-place variants.
+# Abstract sketch interface: AbstractSketch, AdjointSketch, sizes, allocating `*` and argument checks.
+
+"""
+    AbstractSketch{T}
+
+Supertype of random sketching operators: a `d × m` linear map `S` with element type `T`,
+usually with `d ≪ m`. It is deliberately not an `AbstractMatrix`: some operators have no cheap
+`getindex`, and generic matrix fallbacks would silently cost O(dm) per column.
+
+# Interface
+
+- `size(S)` returns `(d, m)`; `eltype(S)` returns `T`.
+- Left sketching, for `A` with `m` rows: `S * A`, `mul!(B, S, A)` and
+  `mul!(B, S, A, α, β)` (`B = α S A + β B`). `A` may be a vector.
+- Right sketching, for `A` with `m` columns: `A * S'`, `mul!(B, A, S')` and
+  `mul!(B, A, S', α, β)`. `S'` is an [`AdjointSketch`](@ref).
+- `Matrix(S)` materialises `S` (for tests and small problems).
+
+`S`, `A` and `B` must share the element type `T`; otherwise an `ArgumentError` is thrown.
+
+# Construction
+
+Every sketch type is built as `SketchType(T, d, m; seed)`, and `SketchType(d, m; seed)` uses
+`T = Float64`. Other keywords have defaults, so generic code can take a sketch type and call
+`sketch(T, d, m; seed)`. `seed` is an integer in `0:typemax(UInt64)`; to draw one from an
+existing random number generator use `seed = rand(rng, UInt64)`.
+
+The same `(T, d, m, seed)` and keywords give the same sketch, whatever the thread count, within
+one Julia version (Julia does not promise stable random streams across versions).
+
+Every sketch satisfies E[SᴴS] = I.
+"""
+abstract type AbstractSketch{T} end
+
+Base.eltype(::Type{<:AbstractSketch{T}}) where {T} = T
+Base.size(S::AbstractSketch, i::Integer) = i <= 2 ? size(S)[i] : 1
+
+"""
+    AdjointSketch{T,S<:AbstractSketch{T}}
+
+The adjoint `S'` of a sketch, used for right sketching `A * S'`. Construct it with `S'` or
+`adjoint(S)`; `(S')' === S`. Like [`AbstractSketch`](@ref) it is not an `AbstractMatrix`.
+
+# Examples
+```jldoctest
+julia> S = GaussianSketch(4, 100; seed = 1);
+
+julia> size(S')
+(100, 4)
+
+julia> size(ones(3, 100) * S')
+(3, 4)
+```
+"""
+struct AdjointSketch{T,S<:AbstractSketch{T}}
+    parent::S
+    AdjointSketch(S::AbstractSketch{T}) where {T} = new{T,typeof(S)}(S)
+end
+
+Base.adjoint(S::AbstractSketch) = AdjointSketch(S)
+Base.adjoint(Sa::AdjointSketch) = Sa.parent
+Base.parent(Sa::AdjointSketch) = Sa.parent
+Base.eltype(::Type{<:AdjointSketch{T}}) where {T} = T
+Base.size(Sa::AdjointSketch) = reverse(size(Sa.parent))
+Base.size(Sa::AdjointSketch, i::Integer) = i <= 2 ? size(Sa)[i] : 1
+Base.Matrix(Sa::AdjointSketch) = Matrix(adjoint(Matrix(Sa.parent)))
+
+function Base.show(io::IO, Sa::AdjointSketch)
+    show(io, Sa.parent)
+    print(io, "'")
+end
+
+# ---------------------------------------------------------------------------------------------
+# Argument checks
+
+function _check_size(d::Integer, m::Integer)
+    d >= 1 || throw(ArgumentError("sketch dimension d must be at least 1; got d = $d"))
+    m >= 1 || throw(ArgumentError("input dimension m must be at least 1; got m = $m"))
+    return nothing
+end
+
+function _check_eltypes(B, S, A)
+    T = eltype(S)
+    (eltype(A) === T && eltype(B) === T) || throw(ArgumentError(
+        "sketch, input and output must share an element type; got sketch $T, " *
+        "input $(eltype(A)), output $(eltype(B))"))
+    return nothing
+end
+
+# B = S * A: S is d × m, A is m × n (or a length-m vector), B is d × n (or length d).
+function _check_left(B, S, A)
+    _check_eltypes(B, S, A)
+    d, m = size(S)
+    size(A, 1) == m ||
+        throw(DimensionMismatch("sketch is $d × $m but input has $(size(A, 1)) rows"))
+    (size(B, 1) == d && size(B, 2) == size(A, 2) && ndims(B) == ndims(A)) ||
+        throw(DimensionMismatch("output has size $(size(B)); expected $(ndims(A) == 1 ? (d,) : (d, size(A, 2)))"))
+    Base.require_one_based_indexing(B, A)
+    return nothing
+end
+
+# B = A * S': S is d × m, A is p × m, B is p × d.
+function _check_right(B, A, S)
+    _check_eltypes(B, S, A)
+    d, m = size(S)
+    size(A, 2) == m ||
+        throw(DimensionMismatch("sketch is $d × $m but input has $(size(A, 2)) columns"))
+    size(B) == (size(A, 1), d) ||
+        throw(DimensionMismatch("output has size $(size(B)); expected $((size(A, 1), d))"))
+    Base.require_one_based_indexing(B, A)
+    return nothing
+end
+
+# Output array for sketching A. Sketches are dense, so a sparse input gets a dense output.
+_output(A::AbstractArray, ::Type{T}, dims::Dims) where {T} = similar(A, T, dims)
+_output(::SparseArrays.AbstractSparseArray, ::Type{T}, dims::Dims) where {T} = Array{T}(undef, dims)
+
+# B ← β B, with β = 0 overwriting (so NaN or uninitialised B is fine).
+function _scale!(B, β::Number)
+    if iszero(β)
+        fill!(B, zero(eltype(B)))
+    elseif !isone(β)
+        rmul!(B, β)
+    end
+    return B
+end
+
+# ---------------------------------------------------------------------------------------------
+# Generic allocating products and three-argument mul!
+#
+# The mul! wrappers in this package are @inline so that constant α and β reach LinearAlgebra's
+# mul!: on Julia 1.10 it picks its kernel from their values, and a runtime α or β costs a small
+# allocation per call.
+
+function Base.:*(S::AbstractSketch, A::AbstractVector)
+    _check_eltypes(A, S, A)
+    return mul!(_output(A, eltype(S), (size(S, 1),)), S, A)
+end
+
+function Base.:*(S::AbstractSketch, A::AbstractMatrix)
+    _check_eltypes(A, S, A)
+    return mul!(_output(A, eltype(S), (size(S, 1), size(A, 2))), S, A)
+end
+
+function Base.:*(A::AbstractMatrix, Sa::AdjointSketch)
+    _check_eltypes(A, Sa.parent, A)
+    return mul!(_output(A, eltype(Sa), (size(A, 1), size(Sa, 2))), A, Sa)
+end
+
+@inline LinearAlgebra.mul!(B::AbstractVecOrMat, S::AbstractSketch, A::AbstractVecOrMat) =
+    mul!(B, S, A, true, false)
+
+@inline LinearAlgebra.mul!(B::AbstractMatrix, A::AbstractMatrix, Sa::AdjointSketch) =
+    mul!(B, A, Sa, true, false)

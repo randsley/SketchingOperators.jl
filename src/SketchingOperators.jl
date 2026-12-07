@@ -5,6 +5,12 @@ Random sketching operators (dense Gaussian, sparse sign, and subsampled trigonom
 """
 module SketchingOperators
 
+using LinearAlgebra: LinearAlgebra, mul!, rmul!
+using Random: Random, AbstractRNG, Xoshiro, randn!
+using SparseArrays: SparseArrays, AbstractSparseMatrixCSC, SparseMatrixCSC, nonzeros, nzrange, rowvals
+
+export AbstractSketch, AdjointSketch, GaussianSketch, SparseSignSketch
+
 include("types.jl")
 include("rng.jl")
 include("gaussian.jl")
