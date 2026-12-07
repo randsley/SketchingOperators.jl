@@ -9,6 +9,6 @@ using JET
         Aqua.test_all(SketchingOperators; stale_deps = false)
     end
     @testset "Static analysis (JET)" begin
-        JET.test_package(SketchingOperators; target_defined_modules = true)
+        JET.test_package(SketchingOperators; target_modules = (SketchingOperators,))
     end
 end
