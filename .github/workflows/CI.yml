@@ -1,6 +1,6 @@
 name: CI
 on:
-  # Commits that only touch the paper, benchmarks, development notes, the README or the
+  # Commits that only touch the benchmarks, development notes, the README or the
   # Dependabot settings don't run the tests or the docs build. (Path filters do not apply
   # to tag pushes, so releases are always tested.)
   push:
@@ -71,10 +71,3 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }}
-      - name: Run doctests
-        shell: julia --project=docs --color=yes {0}
-        run: |
-          using Documenter: DocMeta, doctest
-          using SketchingOperators
-          DocMeta.setdocmeta!(SketchingOperators, :DocTestSetup, :(using SketchingOperators); recursive=true)
-          doctest(SketchingOperators)
