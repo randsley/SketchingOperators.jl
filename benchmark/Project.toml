@@ -5,3 +5,6 @@ SketchingOperators = "59a3a2e7-e11b-45da-ac94-731366fd01a6"
 
 [sources]
 SketchingOperators = {path = ".."}
+
+[compat]
+BenchmarkTools = "1.8.0"
