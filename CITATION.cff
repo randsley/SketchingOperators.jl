@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use SketchingOperators.jl in your work, please cite it as below."
+type: software
+title: "SketchingOperators.jl: random sketching operators for randomized numerical linear algebra in Julia"
+abstract: >-
+  Random sketching operators (dense Gaussian, sparse sign, and subsampled trigonometric transforms) with fast application to vectors and matrices, as building blocks for randomized numerical linear algebra.
+authors:
+  - family-names: Randsley
+    given-names: Nigel
+    affiliation: Independent Researcher
+    orcid: "https://orcid.org/0000-0001-5291-8938"
+repository-code: "https://github.com/randsley/SketchingOperators.jl"
+url: "https://randsley.github.io/SketchingOperators.jl/stable/"
+license: MIT
+version: 0.1.0
+keywords:
+  - randomized numerical linear algebra
+  - sketching
+  - Julia
+  - random projections
