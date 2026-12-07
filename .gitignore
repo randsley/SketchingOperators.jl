@@ -10,3 +10,6 @@
 .DS_Store
 /docs/src/examples/
 /examples/Manifest*.toml
+/CLAUDE.md
+/dev/
+/ROADMAP.md
