@@ -3,13 +3,13 @@
 [![CI](https://github.com/randsley/SketchingOperators.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/randsley/SketchingOperators.jl/actions/workflows/CI.yml?query=branch%3Amain)
 [![Dev docs](https://img.shields.io/badge/docs-dev-blue.svg)](https://randsley.github.io/SketchingOperators.jl/dev/)
 
-Random sketching operators (dense Gaussian, sparse sign, and subsampled trigonometric transforms) with fast application to vectors and matrices, as building blocks for randomized numerical linear algebra.
+Random sketching operators (dense Gaussian, sparse sign, and subsampled trigonometric transforms) with fast application to vectors and matrices, as building blocks for randomised numerical linear algebra.
 
 Planned operators:
 
 - Dense Gaussian
 - Sparse sign (SASO)
-- Subsampled randomized Fourier and Hadamard transforms
+- Subsampled randomised Fourier and Hadamard transforms
 
 This package plays the role that RandBLAS plays for RandLAPACK [(Murray et al., 2023)](https://arxiv.org/abs/2302.11474) and is the sketching layer for [SketchedFactorizations.jl](https://github.com/randsley/SketchedFactorizations.jl).
 
