@@ -13,6 +13,21 @@ function hadamard_matrix(n::Integer)
     return H
 end
 
+# Textbook in-place transform, one pass per stage: the reference the cache-blocked _fwht! must
+# match bitwise (it does the same additions in the same order per entry).
+function fwht_naive!(x::AbstractVector)
+    n = length(x)
+    h = 1
+    while h < n
+        for i in 1:(2h):n, j in i:(i + h - 1)
+            a, b = x[j], x[j + h]
+            x[j], x[j + h] = a + b, a - b
+        end
+        h *= 2
+    end
+    return x
+end
+
 # The same data in higher precision, for an accurate reference H * x.
 widen_data(x::AbstractArray{<:Real}) = big.(x)
 widen_data(x::AbstractArray{<:Complex}) = Complex{BigFloat}.(x)
@@ -58,6 +73,19 @@ fwht_tol(T, n, ref) = log2(n) * eps(real(T)) * norm(ref)
             @test eltype(y) === BigFloat
             @test norm(y - ref) <= fwht_tol(BigFloat, n, ref)
         end
+    end
+
+    @testset "cache-blocked kernel is bitwise the textbook one" begin
+        # Sizes around the chunk length (4096 for Float64, 2048 for ComplexF64), where the
+        # split between in-chunk and whole-vector stages changes, and odd numbers of stages.
+        for T in (Float32, Float64, ComplexF64), k in 0:16
+            x = randn(Xoshiro(k), T, 2^k)
+            @test _fwht!(copy(x)) == fwht_naive!(copy(x))
+        end
+        x = BigFloat.(randn(Xoshiro(1), 2^9))
+        @test _fwht!(copy(x)) == fwht_naive!(copy(x))
+        @test SketchingOperators._fwht_chunk(Float64) == 4096
+        @test SketchingOperators._fwht_chunk(ComplexF64) == 2048
     end
 
     @testset "matrix version transforms each column" begin

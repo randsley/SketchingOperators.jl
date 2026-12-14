@@ -15,23 +15,20 @@ Cost: `m̃ log₂ m̃` additions and subtractions per column, no multiplications
 (`u` the unit roundoff): each of the `log₂ m̃` butterfly stages rounds each entry once, and the
 later stages scale every error by the same factor as the data.
 
-This is the naive version: one pass over `x` per stage. The cache-blocked kernel (plan step 6)
-must agree with it.
+Cache-blocked: the stages that stay inside chunks of `_fwht_chunk(T)` entries run chunk by chunk
+(one pass over memory for all of them), and the rest run over the whole vector. Stages are fused
+in pairs (radix 4), so each pass does two of them. Every entry goes through the same additions in
+the same order as in the textbook one-stage-per-pass algorithm, so the result is bitwise the same.
 """
 function _fwht!(x::AbstractVector)
     Base.require_one_based_indexing(x)
     n = length(x)
     _check_pow2(n)
-    h = 1
-    @inbounds while h < n
-        for i in 1:(2h):n, j in i:(i + h - 1)
-            a = x[j]
-            b = x[j + h]
-            x[j] = a + b
-            x[j + h] = a - b
-        end
-        h *= 2
+    L = min(n, _fwht_chunk(eltype(x)))
+    for lo in 0:L:(n - 1)
+        _fwht_stages!(x, lo, L, 1)      # stages h = 1, 2, …, L/2 inside each chunk
     end
+    _fwht_stages!(x, 0, n, L)           # stages h = L, 2L, …, n/2 over the whole vector
     return x
 end
 
@@ -42,6 +39,48 @@ function _fwht!(X::AbstractMatrix)
         _fwht!(view(X, :, c))
     end
     return X
+end
+
+# Chunk length for the in-cache stages: 32 KiB of entries (a power of 2), well inside the L1 data
+# cache of current CPUs. Measured on an Apple M1 at m̃ = 2²⁰, Float64: see the v0.2 plan, step 6.
+_fwht_chunk(::Type{T}) where {T} = prevpow(2, max(1, 32768 ÷ max(1, sizeof(T))))
+
+# Stages h₀, 2h₀, …, len/2 on x[lo+1 : lo+len], two at a time while possible.
+@inline function _fwht_stages!(x, lo::Int, len::Int, h0::Int)
+    h = h0
+    while 4h <= len
+        _fwht_radix4!(x, lo, len, h)
+        h *= 4
+    end
+    h < len && _fwht_radix2!(x, lo, len, h)
+    return x
+end
+
+# Stages h and 2h in one pass: per group of 4h entries, the butterflies of stage h on (a, b) and
+# (c, e), then those of stage 2h on the results, exactly as two separate passes would do them.
+@inline function _fwht_radix4!(x, lo::Int, len::Int, h::Int)
+    @inbounds for i in lo:(4h):(lo + len - 1)
+        @simd for j in (i + 1):(i + h)
+            a, b, c, e = x[j], x[j + h], x[j + 2h], x[j + 3h]
+            a1, b1, c1, e1 = a + b, a - b, c + e, c - e
+            x[j] = a1 + c1
+            x[j + h] = b1 + e1
+            x[j + 2h] = a1 - c1
+            x[j + 3h] = b1 - e1
+        end
+    end
+    return x
+end
+
+@inline function _fwht_radix2!(x, lo::Int, len::Int, h::Int)
+    @inbounds for i in lo:(2h):(lo + len - 1)
+        @simd for j in (i + 1):(i + h)
+            a, b = x[j], x[j + h]
+            x[j] = a + b
+            x[j + h] = a - b
+        end
+    end
+    return x
 end
 
 function _check_pow2(n::Integer)
