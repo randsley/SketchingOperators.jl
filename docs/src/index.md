@@ -34,8 +34,8 @@ all work.
 
 `sketch!` never allocates. `mul!` does not allocate for [`GaussianSketch`](@ref) and
 [`SparseSignSketch`](@ref), which need no scratch memory (their workspace is empty).
-[`HadamardSketch`](@ref) needs scratch of up to `16 m̃` elements, `m̃ = nextpow(2, m)`: its `mul!`
-allocates it on every call, so code that sketches repeatedly should make one workspace and call
+[`HadamardSketch`](@ref) needs scratch, `m̃ = nextpow(2, m)` elements for left sketching and up
+to `16 m̃` for right sketching: its `mul!` allocates it on every call, so code that sketches repeatedly should make one workspace and call
 `sketch!`:
 
 ```julia

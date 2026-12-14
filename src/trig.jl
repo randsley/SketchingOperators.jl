@@ -178,15 +178,22 @@ end
 
 Scratch memory for products with a [`HadamardSketch`](@ref): an `m̃ × nb` matrix, which holds a
 block of `nb` padded columns of `A` (or rows, for right sketching) while they are transformed.
-Get one from [`sketch_workspace`](@ref); `nb` is at most 16, so it takes at most
-`16 m̃` elements of type `T`.
+Get one from [`sketch_workspace`](@ref): for left sketching `nb = 1` (`m̃` elements), for right
+sketching `nb = min(16, p)` for `A` with `p` rows (at most `16 m̃` elements).
+
+Left sketching transforms each column of `A` on its own, so wider blocks do not help it. Right
+sketching copies rows of `A`, which are strided in memory; wider blocks read more of each cache
+line. Measured on an Apple M1 at m = 10⁶, n = 100, d = 200 (Float64): left 0.264 s at every
+width from 1 to 64; right 0.70, 0.52, 0.375, 0.36 s at widths 1, 2, 16, 32.
 """
 struct HadamardWorkspace{T}
     X::Matrix{T}
 end
 
-_workspace(S::HadamardSketch{T}, w::Integer) where {T} =
-    HadamardWorkspace{T}(Matrix{T}(undef, S.mpad, _workspace_width(w)))
+_left_workspace(S::HadamardSketch{T}, n::Integer) where {T} =
+    HadamardWorkspace{T}(Matrix{T}(undef, S.mpad, 1))
+_right_workspace(S::HadamardSketch{T}, p::Integer) where {T} =
+    HadamardWorkspace{T}(Matrix{T}(undef, S.mpad, clamp(Int(p), 1, 16)))
 
 # A HadamardSketch needs scratch: NoWorkspace is a mistake here, not a request to allocate.
 _sketch_left!(B, S::HadamardSketch, A, ws::NoWorkspace, α, β) = _workspace_mismatch(S, ws)
@@ -283,15 +290,22 @@ function _load_columns!(Xb, S::HadamardSketch, A::AbstractSparseMatrixCSC, c0)
     return Xb
 end
 
-# Xb[:, i] = E D A[r0 + i - 1, :]ᵀ (no conjugation: S is real, so A Sᴴ = A Sᵀ). The inner loop
-# runs down a column of A, so A is read contiguously.
+# Xb[:, i] = E D A[r0 + i - 1, :]ᵀ (no conjugation: S is real, so A Sᴴ = A Sᵀ). A transposing
+# copy, tiled over _ROW_TILE columns of A at a time: the tile's w × _ROW_TILE entries of A stay in
+# cache while each column of Xb is written contiguously. At m = 10⁶, w = 16, Float64 on an Apple
+# M1 this took 24 ms per block against 61 ms untiled (tiles of 256–1024 within 5 %).
+const _ROW_TILE = 256
+
 function _load_rows!(Xb, S::HadamardSketch, A::AbstractMatrix, r0)
     m, neg, w = S.m, S.negate, size(Xb, 2)
-    @inbounds for j in 1:m
-        s = neg[j]
+    @inbounds for j0 in 1:_ROW_TILE:m
+        j1 = min(j0 + _ROW_TILE - 1, m)
         for i in 1:w
-            a = A[r0 + i - 1, j]
-            Xb[j, i] = s ? -a : a
+            r = r0 + i - 1
+            for j in j0:j1
+                a = A[r, j]
+                Xb[j, i] = neg[j] ? -a : a
+            end
         end
     end
     @inbounds for i in 1:w, j in (m + 1):size(Xb, 1)

@@ -50,11 +50,11 @@ using SketchingOperators: NoWorkspace, HadamardWorkspace
     @testset "HadamardSketch workspace" begin
         S = HadamardSketch(8, 200; seed = 1)                    # m̃ = 256
         ws = sketch_workspace(S, randn(200, 5))
-        @test ws isa HadamardWorkspace{Float64} && size(ws.X) == (256, 5)
-        @test size(sketch_workspace(S, randn(200)).X) == (256, 1)          # vector: width 1
-        @test size(sketch_workspace(S, randn(200, 100)).X) == (256, 16)    # capped at 16
-        @test size(sketch_workspace(S, randn(200, 0)).X) == (256, 1)       # at least 1
+        @test ws isa HadamardWorkspace{Float64} && size(ws.X) == (256, 1)  # left: one column
+        @test size(sketch_workspace(S, randn(200)).X) == (256, 1)
         @test size(sketch_workspace(randn(3, 200), S').X) == (256, 3)      # right: rows of A
+        @test size(sketch_workspace(randn(100, 200), S').X) == (256, 16)   # capped at 16
+        @test size(sketch_workspace(randn(0, 200), S').X) == (256, 1)      # at least 1
         @test sketch_workspace(HadamardSketch(ComplexF64, 8, 200; seed = 1), randn(ComplexF64, 200, 2)) isa
               HadamardWorkspace{ComplexF64}
         # NoWorkspace is a mistake for a sketch that needs scratch, not a request to allocate.

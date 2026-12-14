@@ -175,10 +175,11 @@ struct NoWorkspace end
     sketch_workspace(A, S')
 
 Scratch memory for [`sketch!`](@ref) with the sketch `S`: for left sketching `S * A` in the first
-form, right sketching `A * S'` in the second. The shape of `A` only sets the block width (up to
-16 columns of `A`, or 16 rows for right sketching); the workspace then serves any later product
-with `S`, left or right, whatever the size of `A`, only more slowly if `A` is wider than the
-workspace. Its element type is `eltype(S)`.
+form, right sketching `A * S'` in the second. The shape of `A` and the direction only size the
+workspace; it then serves any later product with `S`, left or right, whatever the size of `A`,
+though a workspace made for one direction may be slower in the other (for `HadamardSketch`, a
+left workspace holds one padded column and a right one up to 16, see [`HadamardWorkspace`](@ref)).
+Its element type is `eltype(S)`.
 
 Sketches that need no scratch memory return a `NoWorkspace()`, so generic code can always call
 `sketch_workspace` and `sketch!`.
@@ -193,14 +194,13 @@ julia> sketch!(zeros(8, 3), S, A, ws) == S * A
 true
 ```
 """
-sketch_workspace(S::AbstractSketch, A::AbstractVecOrMat) = _workspace(S, size(A, 2))
-sketch_workspace(A::AbstractMatrix, Sa::AdjointSketch) = _workspace(Sa.parent, size(A, 1))
+sketch_workspace(S::AbstractSketch, A::AbstractVecOrMat) = _left_workspace(S, size(A, 2))
+sketch_workspace(A::AbstractMatrix, Sa::AdjointSketch) = _right_workspace(Sa.parent, size(A, 1))
 
-# Workspace for a sketch, to process `w` columns (left) or rows (right) of A per block.
-_workspace(::AbstractSketch, w::Integer) = NoWorkspace()
-
-# Block width for a workspace: up to 16 (the SASO left kernel's best width in v0.1), at least 1.
-_workspace_width(w::Integer) = clamp(Int(w), 1, 16)
+# Workspace for a sketch, for left sketching of n columns or right sketching of p rows. Sketches
+# that need scratch memory override these.
+_left_workspace(::AbstractSketch, n::Integer) = NoWorkspace()
+_right_workspace(::AbstractSketch, p::Integer) = NoWorkspace()
 
 """
     sketch!(B, S, A, ws, α = true, β = false) -> B

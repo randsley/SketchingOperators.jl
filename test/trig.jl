@@ -234,7 +234,7 @@ widen_any(x) = Complex{BigFloat}.(x)
         A, C = randn(Xoshiro(1), 300, 40), randn(Xoshiro(2), 33, 300)
         B, D = S * A, C * S'
         for w in (1, 3, 16)                               # block widths 1, 3, 16
-            ws = sketch_workspace(S, randn(300, w))
+            ws = sketch_workspace(randn(w, 300), S')       # right workspace of width w
             @test sketch!(zeros(12, 40), S, A, ws) == B   # same operations per column: bitwise
             @test sketch!(zeros(33, 12), C, S', ws) == D
         end
