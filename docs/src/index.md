@@ -1,6 +1,6 @@
 # SketchingOperators.jl
 
-Random sketching operators (dense Gaussian and sparse sign; subsampled trigonometric transforms are planned) with fast application to vectors and matrices, as building blocks for randomised numerical linear algebra.
+Random sketching operators (dense Gaussian, sparse sign, and subsampled randomised Hadamard transform) with fast application to vectors and matrices, as building blocks for randomised numerical linear algebra.
 
 It plays the role for randomised numerical linear algebra in Julia that RandBLAS plays for RandLAPACK [Murray2023](@citet).
 
