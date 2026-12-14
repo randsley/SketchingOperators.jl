@@ -12,4 +12,5 @@ using JET
     end
     include("interface.jl")
     include("statistics.jl")
+    include("trig.jl")
 end
