@@ -89,3 +89,63 @@ fwht_tol(T, n, ref) = log2(n) * eps(real(T)) * norm(ref)
         @test (@allocated _fwht!(X)) == 0
     end
 end
+
+@testset "HadamardSketch: construction" begin
+    @testset "properties" begin
+        S = HadamardSketch(16, 1000; seed = 7)
+        @test S isa AbstractSketch{Float64}
+        @test eltype(S) === Float64 && size(S) == (16, 1000) && size(S, 2) == 1000
+        @test sprint(show, S) == "HadamardSketch(Float64, 16, 1000; seed = 7)"
+        @test S.mpad == 1024 && length(S.negate) == 1000
+        @test issorted(S.rows) && allunique(S.rows) && all(in(1:1024), S.rows)
+        @test HadamardSketch(Float32, 16, 1000; seed = 7) isa AbstractSketch{Float32}
+        @test size(S') == (1000, 16) && S'' === S
+        # The constructor convention generic callers rely on: sketch(T, d, m; seed).
+        sk = HadamardSketch
+        @test sk(ComplexF64, 4, 9; seed = 1) isa HadamardSketch{ComplexF64}
+    end
+
+    @testset "padding edge cases" begin
+        @test HadamardSketch(1, 1; seed = 1).mpad == 1
+        @test HadamardSketch(3, 1024; seed = 1).mpad == 1024        # already a power of 2
+        @test HadamardSketch(3, 1025; seed = 1).mpad == 2048
+        S = HadamardSketch(8, 5; seed = 2)                          # d may exceed m, up to m̃
+        @test S.mpad == 8 && S.rows == 1:8
+    end
+
+    @testset "reproducibility" begin
+        S1 = HadamardSketch(32, 3000; seed = 11)
+        S2 = HadamardSketch(32, 3000; seed = 11)
+        S3 = HadamardSketch(32, 3000; seed = 12)
+        @test S1.negate == S2.negate && S1.rows == S2.rows && Matrix(S1) == Matrix(S2)
+        @test Matrix(S1) != Matrix(S3)
+        # The element type does not change the random draws.
+        @test Matrix(HadamardSketch(Float32, 32, 3000; seed = 11)) == Float32.(Matrix(S1))
+    end
+
+    @testset "Matrix(S) is (1/√d) R H D E" begin
+        for (d, m) in ((1, 1), (4, 8), (6, 13), (20, 100))
+            S = HadamardSketch(d, m; seed = d + m)
+            H = hadamard_matrix(S.mpad)
+            D = Diagonal([neg ? -1 : 1 for neg in S.negate])
+            @test Matrix(S) == H[S.rows, 1:m] * D / sqrt(d)    # entries ±1/√d, exact
+        end
+    end
+
+    @testset "diagonal of SᴴS is exactly 1" begin
+        # Each column of S has d entries ±1/√d: the sum of their squares is 1 up to d roundings
+        # of numbers ≤ 1, so within d·eps(T).
+        for T in (Float32, Float64, ComplexF64)
+            M = Matrix(HadamardSketch(T, 24, 200; seed = 3))
+            @test maximum(abs.(diag(M' * M) .- 1)) <= 24 * eps(real(T))
+        end
+    end
+
+    @testset "argument checks" begin
+        @test_throws ArgumentError HadamardSketch(0, 10; seed = 1)
+        @test_throws ArgumentError HadamardSketch(4, 0; seed = 1)
+        @test_throws ArgumentError HadamardSketch(17, 16; seed = 1)     # d > m̃ = 16
+        @test HadamardSketch(16, 9; seed = 1).mpad == 16                 # d = m̃ is allowed
+        @test_throws ArgumentError HadamardSketch(4, 10; seed = -1)
+    end
+end

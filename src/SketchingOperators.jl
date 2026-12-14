@@ -9,7 +9,7 @@ using LinearAlgebra: LinearAlgebra, mul!, rmul!
 using Random: Random, AbstractRNG, Xoshiro, randn!
 using SparseArrays: SparseArrays, AbstractSparseMatrixCSC, SparseMatrixCSC, nonzeros, nzrange, rowvals
 
-export AbstractSketch, AdjointSketch, GaussianSketch, SparseSignSketch
+export AbstractSketch, AdjointSketch, GaussianSketch, HadamardSketch, SparseSignSketch
 
 include("types.jl")
 include("rng.jl")
