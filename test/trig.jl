@@ -151,13 +151,27 @@ end
         @test Matrix(HadamardSketch(Float32, 32, 3000; seed = 11)) == Float32.(Matrix(S1))
     end
 
-    @testset "Matrix(S) is (1/√d) R H D E" begin
+    @testset "Matrix(S) is (1/√d) R H P D" begin
         for (d, m) in ((1, 1), (4, 8), (6, 13), (20, 100))
             S = HadamardSketch(d, m; seed = d + m)
             H = hadamard_matrix(S.mpad)
             D = Diagonal([neg ? -1 : 1 for neg in S.negate])
-            @test Matrix(S) == H[S.rows, 1:m] * D / sqrt(d)    # entries ±1/√d, exact
+            P = zeros(Int, S.mpad, m)
+            for j in 1:m
+                P[S.pos[j], j] = 1
+            end
+            @test Matrix(S) == H[S.rows, :] * P * D / sqrt(d)    # entries ±1/√d, exact
         end
+    end
+
+    @testset "positions are distinct and cover m̃ when m = m̃" begin
+        S = HadamardSketch(8, 1000; seed = 4)
+        @test S.pos isa Vector{Int32} && length(S.pos) == 1000
+        @test allunique(S.pos) && all(in(1:1024), S.pos)
+        @test sort(HadamardSketch(8, 1024; seed = 4).pos) == 1:1024
+        # Uniform placement: over many seeds, input 1 lands in each half of 1:m̃ about equally.
+        # Binomial(4000, 1/2) has standard deviation √1000 ≈ 31.6; 6 sd is 190.
+        @test abs(count(s -> HadamardSketch(1, 100; seed = s).pos[1] <= 64, 1:4000) - 2000) < 190
     end
 
     @testset "diagonal of SᴴS is exactly 1" begin
@@ -175,6 +189,7 @@ end
         @test_throws ArgumentError HadamardSketch(17, 16; seed = 1)     # d > m̃ = 16
         @test HadamardSketch(16, 9; seed = 1).mpad == 16                 # d = m̃ is allowed
         @test_throws ArgumentError HadamardSketch(4, 10; seed = -1)
+        @test_throws ArgumentError HadamardSketch(4, 2^30 + 1; seed = 1)   # positions are Int32
     end
 end
 

@@ -10,6 +10,20 @@ It plays the role for randomised numerical linear algebra in Julia that RandBLAS
 |:--|:--|:--|
 | [`GaussianSketch`](@ref) | dense `d × m` | O(dmn), through BLAS |
 | [`SparseSignSketch`](@ref) | `k` nonzeros per column | O(kmn) |
+| [`HadamardSketch`](@ref) (SRHT) | `m` signs, `m` positions, `d` row indices | O(n m̃ log m̃), independent of `d` |
+
+[`HadamardSketch`](@ref) pads its input to `m̃ = nextpow(2, m)`, so its cost is up to twice
+what `m` alone would suggest when `m` is just above a power of 2. It places the input entries at
+random positions before the transform; this differs from the textbook SRHT, which fails on
+inputs concentrated on a few coordinates (see its docstring).
+
+Which operator is quickest depends on the sizes and the direction. On one machine (Apple M1,
+single-threaded sketch code, `benchmark/acceptance_srht.jl`), at `m = 10⁶`, `n = 100`,
+`d = 200`: left sketching took 0.32 s (SRHT), 0.36 s (sparse sign), 0.90 s (Gaussian, one BLAS
+thread) and 0.32 s (Gaussian, four threads); right sketching 0.46, 0.16, 0.97 and 0.30 s.
+The Gaussian cost grows with `d` and the others' do not: at `m = 2¹⁶`, `d = 5000`, left
+sketching took 17 ms (SRHT), 82 ms (sparse sign) and 1.45 s (Gaussian, one thread). Memory at
+`m = 10⁶`, `d = 200`: 4.3 MB (SRHT), 136 MB (sparse sign), 1.6 GB (Gaussian).
 
 ## Interface
 
@@ -34,8 +48,8 @@ all work.
 
 `sketch!` never allocates. `mul!` does not allocate for [`GaussianSketch`](@ref) and
 [`SparseSignSketch`](@ref), which need no scratch memory (their workspace is empty).
-[`HadamardSketch`](@ref) needs scratch, `m̃ = nextpow(2, m)` elements for left sketching and up
-to `16 m̃` for right sketching: its `mul!` allocates it on every call, so code that sketches repeatedly should make one workspace and call
+[`HadamardSketch`](@ref) needs scratch, `m̃ + m` elements for left sketching and up to
+`m̃ + 16 m` for right sketching: its `mul!` allocates it on every call, so code that sketches repeatedly should make one workspace and call
 `sketch!`:
 
 ```julia

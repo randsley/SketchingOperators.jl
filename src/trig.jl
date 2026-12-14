@@ -96,25 +96,34 @@ end
     HadamardSketch(T, d, m; seed)
     HadamardSketch(d, m; seed)
 
-Subsampled randomised Hadamard transform (SRHT): the `d × m` sketch
+Subsampled randomised Hadamard transform (SRHT) with randomly placed inputs: the `d × m` sketch
 
-    S = (1/√d) · R · H · D · E,
+    S = (1/√d) · R · H · P · D,
 
-where `E` pads the input with zeros from length `m` to `m̃ = nextpow(2, m)`, `D` multiplies
-it by independent random signs ±1, `H` is the unnormalised `m̃ × m̃` Walsh–Hadamard matrix
-(entries ±1, `H'H = m̃ I`), and `R` keeps `d` of the `m̃` rows, chosen uniformly without
-replacement. Every entry of `S` is `±1/√d`, and E[SᴴS] = I; the diagonal of SᴴS is exactly 1
-for every draw.
+where `D` multiplies the input by independent random signs ±1, `P` places its `m` entries at
+distinct uniformly random positions of a zero vector of length `m̃ = nextpow(2, m)`, `H` is the
+unnormalised `m̃ × m̃` Walsh–Hadamard matrix (entries ±1, `H'H = m̃ I`), and `R` keeps `d` of the
+`m̃` rows, chosen uniformly without replacement. Every entry of `S` is `±1/√d`, and
+E[SᴴS] = I; the diagonal of SᴴS is exactly 1 for every draw.
 
 The random signs spread out any input vector so that a few sampled rows see all of it, which is
-what makes the subsampling safe [Ailon2009](@cite); the subspace-embedding analysis used here is
-that of [Tropp2011](@cite) (see also [Boutsidis2013](@cite)). The Fourier variant (SRFT) is from
+what makes the subsampling safe [Ailon2009](@cite); the subspace-embedding analysis is that of
+[Tropp2011](@cite) (see also [Boutsidis2013](@cite)). The Fourier variant (SRFT) is from
 [Woolfe2008](@cite).
 
-Requires `1 ≤ d ≤ m̃`. `S` is stored as the `m` signs and the `d` sorted row indices, so it
-takes O(m + d) memory and O(m + d) time to build. Sketching an `m × n` matrix costs
-O(n m̃ log m̃) additions, whatever `d`. `T` defaults to `Float64`. See [`AbstractSketch`](@ref)
-for the interface and the meaning of `seed`.
+The random placement `P` is an addition to the textbook SRHT, which pads with zeros at the end
+(`P` the identity embedding). The textbook operator fails on inputs concentrated on a few
+coordinates: for the subspace spanned by the first `n` unit vectors, `S U` then has only `n`
+distinct rows, and it is singular unless all of them are sampled (with `n = 32` and `d = 2n` this
+happened for 99.6 % of seeds, at `d = 8n` for 0.7 %). With `P`, that subspace embeds as well as a
+random one. `P` cannot weaken the guarantees: for each fixed `P`, `P D U` is just another
+orthonormal basis, to which the analysis of [Tropp2011](@cite) applies.
+
+Requires `1 ≤ d ≤ m̃` and `m ≤ 2³⁰`. `S` is stored as the `m` signs (bits), the `m` positions
+(`Int32`) and the `d` sorted row indices: O(m + d) memory, about 4.1 MB at `m = 10⁶`, and
+O(m̃ + d) time to build. Sketching an `m × n` matrix costs O(n m̃ log m̃) additions, whatever
+`d`. `T` defaults to `Float64`. See [`AbstractSketch`](@ref) for the interface and the meaning
+of `seed`.
 
 # Examples
 ```jldoctest
@@ -131,14 +140,17 @@ true
 struct HadamardSketch{T} <: AbstractSketch{T}
     d::Int
     m::Int
-    mpad::Int          # m̃ = nextpow(2, m)
-    negate::BitVector  # length m: D[j] = -1 where negate[j]
-    rows::Vector{Int}  # length d, sorted, distinct, in 1:mpad
+    mpad::Int            # m̃ = nextpow(2, m)
+    negate::BitVector    # length m: D[j] = -1 where negate[j]
+    pos::Vector{Int32}   # length m, distinct, in 1:mpad: P puts input entry j at position pos[j]
+    rows::Vector{Int}    # length d, sorted, distinct, in 1:mpad
     seed::UInt64
 end
 
 function HadamardSketch(::Type{T}, d::Integer, m::Integer; seed::Integer) where {T<:Number}
     _check_size(d, m)
+    m <= _HADAMARD_MAX_M || throw(ArgumentError(
+        "HadamardSketch supports m ≤ 2³⁰ = $_HADAMARD_MAX_M rows; got m = $m"))
     mpad = nextpow(2, Int(m))
     d <= mpad || throw(ArgumentError(
         "need d ≤ m̃ = nextpow(2, m) = $mpad rows to sample; got d = $d"))
@@ -146,9 +158,24 @@ function HadamardSketch(::Type{T}, d::Integer, m::Integer; seed::Integer) where 
     rng = _sketch_rng(s)
     d, m = Int(d), Int(m)
     negate = Random.bitrand(rng, m)
+    pos = _random_positions(rng, m, mpad)
     rows = _floyd_sample!(rng, Vector{Int}(undef, d), mpad, falses(mpad))
     sort!(rows)
-    return HadamardSketch{T}(d, m, mpad, negate, rows, s)
+    return HadamardSketch{T}(d, m, mpad, negate, pos, rows, s)
+end
+
+# Positions are stored as Int32, so m̃ = nextpow(2, m) ≤ 2³⁰ < typemax(Int32).
+const _HADAMARD_MAX_M = 2^30
+
+# m distinct uniformly random positions in 1:mpad, in random order (the first m entries of a
+# uniformly random permutation): partial Fisher–Yates shuffle, O(mpad) time and memory.
+function _random_positions(rng::AbstractRNG, m::Int, mpad::Int)
+    p = collect(Int32(1):Int32(mpad))
+    @inbounds for j in 1:m
+        k = rand(rng, j:mpad)
+        p[j], p[k] = p[k], p[j]
+    end
+    return resize!(p, m)
 end
 
 HadamardSketch(d::Integer, m::Integer; seed::Integer) = HadamardSketch(Float64, d, m; seed)
@@ -168,7 +195,7 @@ function Base.Matrix(S::HadamardSketch{T}) where {T}
     v = T(inv(sqrt(real(T)(S.d))))
     M = Matrix{T}(undef, S.d, S.m)
     for c in 1:S.m, (i, r) in enumerate(S.rows)
-        M[i, c] = xor(_hadamard_sign(r, c), S.negate[c]) ? -v : v
+        M[i, c] = xor(_hadamard_sign(r, Int(S.pos[c])), S.negate[c]) ? -v : v
     end
     return M
 end
@@ -176,24 +203,26 @@ end
 """
     HadamardWorkspace{T}
 
-Scratch memory for products with a [`HadamardSketch`](@ref): an `m̃ × nb` matrix, which holds a
-block of `nb` padded columns of `A` (or rows, for right sketching) while they are transformed.
-Get one from [`sketch_workspace`](@ref): for left sketching `nb = 1` (`m̃` elements), for right
-sketching `nb = min(16, p)` for `A` with `p` rows (at most `16 m̃` elements).
+Scratch memory for products with a [`HadamardSketch`](@ref): a vector `x` of length `m̃`, in which
+one padded column of `A` (or row, for right sketching) is placed and transformed, and for right
+sketching an `m × nb` buffer `X` for a block of `nb` rows of `A`, copied with the signs applied.
+Get one from [`sketch_workspace`](@ref): for left sketching `nb = 1`, for right sketching
+`nb = min(16, p)` for `A` with `p` rows; so at most `m̃ + 16 m` elements of type `T`.
 
-Left sketching transforms each column of `A` on its own, so wider blocks do not help it. Right
-sketching copies rows of `A`, which are strided in memory; wider blocks read more of each cache
-line. Measured on an Apple M1 at m = 10⁶, n = 100, d = 200 (Float64): left 0.264 s at every
-width from 1 to 64; right 0.70, 0.52, 0.375, 0.36 s at widths 1, 2, 16, 32.
+Right sketching copies rows of `A`, which are strided in memory; copying a block of rows at a
+time reads more of each cache line. Each row is then placed at its random positions in `x` (see
+[`HadamardSketch`](@ref)) and transformed on its own, so the random access stays within one
+vector of `m̃` entries. Left sketching places each column of `A` in `x` directly.
 """
 struct HadamardWorkspace{T}
-    X::Matrix{T}
+    x::Vector{T}   # m̃: one padded column or row, transformed in place
+    X::Matrix{T}   # m × nb: a block of rows of A, signs applied (right sketching)
 end
 
 _left_workspace(S::HadamardSketch{T}, n::Integer) where {T} =
-    HadamardWorkspace{T}(Matrix{T}(undef, S.mpad, 1))
+    HadamardWorkspace{T}(Vector{T}(undef, S.mpad), Matrix{T}(undef, S.m, 1))
 _right_workspace(S::HadamardSketch{T}, p::Integer) where {T} =
-    HadamardWorkspace{T}(Matrix{T}(undef, S.mpad, clamp(Int(p), 1, 16)))
+    HadamardWorkspace{T}(Vector{T}(undef, S.mpad), Matrix{T}(undef, S.m, clamp(Int(p), 1, 16)))
 
 # A HadamardSketch needs scratch: NoWorkspace is a mistake here, not a request to allocate.
 _sketch_left!(B, S::HadamardSketch, A, ws::NoWorkspace, α, β) = _workspace_mismatch(S, ws)
@@ -201,10 +230,9 @@ _sketch_right!(B, A, Sa::AdjointSketch{<:Any,<:HadamardSketch}, ws::NoWorkspace,
     _workspace_mismatch(Sa.parent, ws)
 
 # ---------------------------------------------------------------------------------------------
-# Products. Every product works in blocks of nb = size(ws.X, 2) columns of A (left) or rows of
-# A (right): copy the block into the scratch with the signs D applied and zero padding E,
-# transform the columns of the scratch (H), and add the sampled rows R, scaled by α/√d, to B.
-# Cost per column or row of A: m copies, m̃ log₂ m̃ additions, d gathers.
+# Products. For each column of A (left) or row of A (right): place it in x with the signs D at
+# the positions P (zeros elsewhere), transform x (H), and add the sampled entries R, scaled by
+# α/√d, to B. Cost per column or row: m placements, m̃ log₂ m̃ additions, d gathers.
 
 # mul! allocates the workspace on every call (documented; sketch! is the allocation-free path).
 @inline function LinearAlgebra.mul!(B::AbstractVecOrMat, S::HadamardSketch, A::AbstractVecOrMat,
@@ -220,9 +248,9 @@ end
 end
 
 function _check_workspace(S::HadamardSketch, ws::HadamardWorkspace)
-    size(ws.X, 1) == S.mpad || throw(ArgumentError(
-        "workspace has $(size(ws.X, 1)) rows but sketch needs m̃ = $(S.mpad); " *
-        "get one from sketch_workspace(S, A)"))
+    (length(ws.x) == S.mpad && size(ws.X, 1) == S.m && size(ws.X, 2) >= 1) ||
+        throw(ArgumentError("workspace is for another sketch size (x of length $(length(ws.x)), " *
+                            "X of size $(size(ws.X))); get one from sketch_workspace(S, A)"))
     return nothing
 end
 
@@ -233,14 +261,11 @@ function _sketch_left!(B, S::HadamardSketch{T}, A, ws::HadamardWorkspace{T}, α,
     _check_left(B, S, A)
     _check_workspace(S, ws)
     _scale!(B, β)
-    X, v = ws.X, _hadamard_scale(S, α)
-    nb, n = size(X, 2), size(A, 2)
-    for c0 in 1:nb:n
-        w = min(nb, n - c0 + 1)
-        Xb = view(X, :, 1:w)
-        _load_columns!(Xb, S, A, c0)
-        _fwht!(Xb)
-        _gather_left!(B, Xb, S, c0, v)
+    x, v = ws.x, _hadamard_scale(S, α)
+    for c in axes(A, 2)
+        _place_column!(x, S, A, c)
+        _fwht!(x)
+        _gather!(B, c, x, S, v, Val(:left))
     end
     return B
 end
@@ -251,85 +276,95 @@ function _sketch_right!(B, A, Sa::AdjointSketch{T,<:HadamardSketch{T}}, ws::Hada
     _check_right(B, A, S)
     _check_workspace(S, ws)
     _scale!(B, β)
-    X, v = ws.X, _hadamard_scale(S, α)
+    x, X, v = ws.x, ws.X, _hadamard_scale(S, α)
     nb, p = size(X, 2), size(A, 1)
     for r0 in 1:nb:p
         w = min(nb, p - r0 + 1)
-        Xb = view(X, :, 1:w)
-        _load_rows!(Xb, S, A, r0)
-        _fwht!(Xb)
-        _gather_right!(B, Xb, S, r0, v)
+        _copy_rows!(X, S, A, r0, w)
+        for i in 1:w
+            _place!(x, S, view(X, :, i))
+            _fwht!(x)
+            _gather!(B, r0 + i - 1, x, S, v, Val(:right))
+        end
     end
     return B
 end
 
-# Xb[:, i] = E D A[:, c0 + i - 1]: signs applied, zero padding below row m.
-function _load_columns!(Xb, S::HadamardSketch, A::AbstractVecOrMat, c0)
-    m, neg = S.m, S.negate
-    @inbounds for i in axes(Xb, 2)
-        c = c0 + i - 1
-        for j in 1:m
-            a = A[j, c]
-            Xb[j, i] = neg[j] ? -a : a
-        end
-        for j in (m + 1):size(Xb, 1)
-            Xb[j, i] = zero(eltype(Xb))
-        end
+# Positions not hit by P must be zero; when m = m̃, P hits every position.
+_zero_unless_full!(x, S::HadamardSketch) = S.m < S.mpad ? fill!(x, zero(eltype(x))) : x
+
+# x = P a for a vector a of length m whose signs are already applied. The writes are random access
+# into x; at m̃ = 2²⁰ (8 MB, inside the L2 cache of an Apple M1) a placement took about 1 ms
+# against 0.5 ms for a contiguous copy.
+function _place!(x, S::HadamardSketch, a)
+    _zero_unless_full!(x, S)
+    pos = S.pos
+    @inbounds for j in 1:S.m
+        x[pos[j]] = a[j]
     end
-    return Xb
+    return x
 end
 
-# Sparse A: zero the block, then scatter the nonzeros. O(m̃ w + nnz of the block's columns).
-function _load_columns!(Xb, S::HadamardSketch, A::AbstractSparseMatrixCSC, c0)
-    fill!(Xb, zero(eltype(Xb)))
-    rv, nz, neg = rowvals(A), nonzeros(A), S.negate
-    @inbounds for i in axes(Xb, 2), q in nzrange(A, c0 + i - 1)
+# x = P D A[:, c].
+function _place_column!(x, S::HadamardSketch, A::AbstractVecOrMat, c)
+    _zero_unless_full!(x, S)
+    neg, pos = S.negate, S.pos
+    @inbounds for j in 1:S.m
+        a = A[j, c]
+        x[pos[j]] = neg[j] ? -a : a
+    end
+    return x
+end
+
+# Sparse A: zero x, then place the nonzeros of column c. O(m̃ + nnz of the column).
+function _place_column!(x, S::HadamardSketch, A::AbstractSparseMatrixCSC, c)
+    fill!(x, zero(eltype(x)))
+    rv, nz, neg, pos = rowvals(A), nonzeros(A), S.negate, S.pos
+    @inbounds for q in nzrange(A, c)
         j, a = rv[q], nz[q]
-        Xb[j, i] = neg[j] ? -a : a
+        x[pos[j]] = neg[j] ? -a : a
     end
-    return Xb
+    return x
 end
 
-# Xb[:, i] = E D A[r0 + i - 1, :]ᵀ (no conjugation: S is real, so A Sᴴ = A Sᵀ). A transposing
-# copy, tiled over _ROW_TILE columns of A at a time: the tile's w × _ROW_TILE entries of A stay in
-# cache while each column of Xb is written contiguously. At m = 10⁶, w = 16, Float64 on an Apple
-# M1 this took 24 ms per block against 61 ms untiled (tiles of 256–1024 within 5 %).
+# X[:, i] = D A[r0 + i - 1, :]ᵀ for i in 1:w (no conjugation: S is real, so A Sᴴ = A Sᵀ). A
+# transposing copy, tiled over _ROW_TILE columns of A at a time: the tile's w × _ROW_TILE entries
+# of A stay in cache while each column of X is written contiguously. At m = 10⁶, w = 16, Float64
+# on an Apple M1 a tiled copy took 24 ms per block against 61 ms untiled (tiles 256–1024 within
+# 5 %).
 const _ROW_TILE = 256
 
-function _load_rows!(Xb, S::HadamardSketch, A::AbstractMatrix, r0)
-    m, neg, w = S.m, S.negate, size(Xb, 2)
+function _copy_rows!(X, S::HadamardSketch, A::AbstractMatrix, r0, w)
+    m, neg = S.m, S.negate
     @inbounds for j0 in 1:_ROW_TILE:m
         j1 = min(j0 + _ROW_TILE - 1, m)
         for i in 1:w
             r = r0 + i - 1
             for j in j0:j1
                 a = A[r, j]
-                Xb[j, i] = neg[j] ? -a : a
+                X[j, i] = neg[j] ? -a : a
             end
         end
     end
-    @inbounds for i in 1:w, j in (m + 1):size(Xb, 1)
-        Xb[j, i] = zero(eltype(Xb))
-    end
-    return Xb
+    return X
 end
 
-# Sparse A: per column of A, find the block's rows among its sorted row indices by binary search.
-# O(m̃ w + m log(nnz per column) + nnz of the block's rows) per block.
-function _load_rows!(Xb, S::HadamardSketch, A::AbstractSparseMatrixCSC, r0)
-    fill!(Xb, zero(eltype(Xb)))
+# Sparse A: zero the block, then per column of A find the block's rows among its sorted row
+# indices by binary search. O(m w + m log(nnz per column) + nnz of the block's rows).
+function _copy_rows!(X, S::HadamardSketch, A::AbstractSparseMatrixCSC, r0, w)
+    fill!(view(X, :, 1:w), zero(eltype(X)))
     rv, nz, neg = rowvals(A), nonzeros(A), S.negate
-    r1 = r0 + size(Xb, 2) - 1
+    r1 = r0 + w - 1
     @inbounds for j in 1:S.m
         rng = nzrange(A, j)
         q = _first_at_least(rv, r0, first(rng), last(rng))
         while q <= last(rng) && rv[q] <= r1
             a = nz[q]
-            Xb[j, rv[q] - r0 + 1] = neg[j] ? -a : a
+            X[j, rv[q] - r0 + 1] = neg[j] ? -a : a
             q += 1
         end
     end
-    return Xb
+    return X
 end
 
 # First index q in lo:hi with v[q] ≥ x (v sorted on lo:hi), or hi + 1 if none.
@@ -345,23 +380,17 @@ function _first_at_least(v, x, lo::Int, hi::Int)
     return lo
 end
 
-# B[k, c0 + i - 1] += v · Xb[rows[k], i].
-function _gather_left!(B, Xb, S::HadamardSketch, c0, v)
-    rows = S.rows
-    @inbounds for i in axes(Xb, 2)
-        c = c0 + i - 1
-        for (k, r) in enumerate(rows)
-            B[k, c] += Xb[r, i] * v
-        end
+# Left: B[k, c] += v · x[rows[k]]. Right: B[r, k] += v · x[rows[k]].
+function _gather!(B, c, x, S::HadamardSketch, v, ::Val{:left})
+    @inbounds for (k, r) in enumerate(S.rows)
+        B[k, c] += x[r] * v
     end
     return B
 end
 
-# B[r0 + i - 1, k] += v · Xb[rows[k], i]: the inner loop runs down a column of B.
-function _gather_right!(B, Xb, S::HadamardSketch, r0, v)
-    rows = S.rows
-    @inbounds for (k, r) in enumerate(rows), i in axes(Xb, 2)
-        B[r0 + i - 1, k] += Xb[r, i] * v
+function _gather!(B, r, x, S::HadamardSketch, v, ::Val{:right})
+    @inbounds for (k, q) in enumerate(S.rows)
+        B[r, k] += x[q] * v
     end
     return B
 end
