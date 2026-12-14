@@ -15,6 +15,10 @@ usually with `d ≪ m`. It is deliberately not an `AbstractMatrix`: some operato
 - Right sketching, for `A` with `m` columns: `A * S'`, `mul!(B, A, S')` and
   `mul!(B, A, S', α, β)`. `S'` is an [`AdjointSketch`](@ref).
 - `Matrix(S)` materialises `S` (for tests and small problems).
+- Workspaces: [`sketch_workspace`](@ref) and [`sketch!`](@ref), the in-place products with
+  preallocated scratch memory. `sketch!` never allocates. `mul!` allocates nothing for
+  `GaussianSketch` and `SparseSignSketch`; for `HadamardSketch` it allocates its scratch on every
+  call, so use `sketch!` in loops.
 
 `S`, `A` and `B` must share the element type `T`; otherwise an `ArgumentError` is thrown.
 
@@ -152,3 +156,75 @@ end
 
 @inline LinearAlgebra.mul!(B::AbstractMatrix, A::AbstractMatrix, Sa::AdjointSketch) =
     mul!(B, A, Sa, true, false)
+
+# ---------------------------------------------------------------------------------------------
+# Workspaces: scratch memory for sketches whose products need it, so that `sketch!` never
+# allocates. One workspace serves any number of later products with the same sketch.
+
+"""
+    NoWorkspace()
+
+The workspace of a sketch whose products need no scratch memory (`GaussianSketch`,
+`SparseSignSketch`): [`sketch_workspace`](@ref) returns it, and [`sketch!`](@ref) with it is
+`mul!`. Not exported; get it from `sketch_workspace`.
+"""
+struct NoWorkspace end
+
+"""
+    sketch_workspace(S, A)
+    sketch_workspace(A, S')
+
+Scratch memory for [`sketch!`](@ref) with the sketch `S`: for left sketching `S * A` in the first
+form, right sketching `A * S'` in the second. The shape of `A` only sets the block width (up to
+16 columns of `A`, or 16 rows for right sketching); the workspace then serves any later product
+with `S`, left or right, whatever the size of `A`, only more slowly if `A` is wider than the
+workspace. Its element type is `eltype(S)`.
+
+Sketches that need no scratch memory return a `NoWorkspace()`, so generic code can always call
+`sketch_workspace` and `sketch!`.
+
+# Examples
+```jldoctest
+julia> S = SparseSignSketch(8, 100; seed = 1); A = ones(100, 3);
+
+julia> ws = sketch_workspace(S, A);
+
+julia> sketch!(zeros(8, 3), S, A, ws) == S * A
+true
+```
+"""
+sketch_workspace(S::AbstractSketch, A::AbstractVecOrMat) = _workspace(S, size(A, 2))
+sketch_workspace(A::AbstractMatrix, Sa::AdjointSketch) = _workspace(Sa.parent, size(A, 1))
+
+# Workspace for a sketch, to process `w` columns (left) or rows (right) of A per block.
+_workspace(::AbstractSketch, w::Integer) = NoWorkspace()
+
+# Block width for a workspace: up to 16 (the SASO left kernel's best width in v0.1), at least 1.
+_workspace_width(w::Integer) = clamp(Int(w), 1, 16)
+
+"""
+    sketch!(B, S, A, ws, α = true, β = false) -> B
+    sketch!(B, A, S', ws, α = true, β = false) -> B
+
+`B = α S A + β B` (left sketching) or `B = α A Sᴴ + β B` (right sketching), using the workspace
+`ws` from [`sketch_workspace`](@ref) for scratch memory. Same meaning and argument checks as the
+corresponding `mul!`, but never allocates, also for sketches whose `mul!` must allocate scratch
+(`HadamardSketch`). A workspace made for another sketch type, element type or input length
+throws an `ArgumentError`.
+"""
+@inline sketch!(B::AbstractVecOrMat, S::AbstractSketch, A::AbstractVecOrMat, ws,
+                α::Number = true, β::Number = false) = _sketch_left!(B, S, A, ws, α, β)
+
+@inline sketch!(B::AbstractMatrix, A::AbstractMatrix, Sa::AdjointSketch, ws,
+                α::Number = true, β::Number = false) = _sketch_right!(B, A, Sa, ws, α, β)
+
+# A sketch with no scratch needs: sketch! is mul!. A sketch that needs scratch overrides these
+# for its own workspace type and rejects NoWorkspace.
+@inline _sketch_left!(B, S::AbstractSketch, A, ::NoWorkspace, α, β) = mul!(B, S, A, α, β)
+@inline _sketch_right!(B, A, Sa::AdjointSketch, ::NoWorkspace, α, β) = mul!(B, A, Sa, α, β)
+
+_sketch_left!(B, S::AbstractSketch, A, ws, α, β) = _workspace_mismatch(S, ws)
+_sketch_right!(B, A, Sa::AdjointSketch, ws, α, β) = _workspace_mismatch(Sa.parent, ws)
+
+_workspace_mismatch(S, ws) = throw(ArgumentError(
+    "workspace of type $(typeof(ws)) does not fit sketch $S; get one from sketch_workspace(S, A)"))

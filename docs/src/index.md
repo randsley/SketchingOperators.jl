@@ -25,9 +25,25 @@ is not an `AbstractMatrix`, so it never falls back to slow element-by-element ma
 - **Right sketching** (wide `A`, `m` columns): `A * S'`, `mul!(B, A, S')`,
   `mul!(B, A, S', α, β)`. `S'` is an [`AdjointSketch`](@ref).
 - **Materialisation.** `Matrix(S)`, for tests and small problems.
+- **Workspaces.** `ws = sketch_workspace(S, A)` (or `sketch_workspace(A, S')`), then
+  `sketch!(B, S, A, ws)`, `sketch!(B, A, S', ws)`, with optional `α, β` as for `mul!`. One
+  workspace serves any later product with the same `S`. See [`sketch_workspace`](@ref).
 
 `S`, `A` and `B` must share one element type: `Float32`, `Float64`, complex and `BigFloat`
-all work. The in-place `mul!` methods do not allocate.
+all work.
+
+`sketch!` never allocates. `mul!` does not allocate for [`GaussianSketch`](@ref) and
+[`SparseSignSketch`](@ref), which need no scratch memory (their workspace is empty).
+[`HadamardSketch`](@ref) needs scratch of up to `16 m̃` elements, `m̃ = nextpow(2, m)`: its `mul!`
+allocates it on every call, so code that sketches repeatedly should make one workspace and call
+`sketch!`:
+
+```julia
+ws = sketch_workspace(S, A)
+for A in blocks
+    sketch!(B, S, A, ws)
+end
+```
 
 ## Guarantees
 

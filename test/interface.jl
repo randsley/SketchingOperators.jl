@@ -2,7 +2,7 @@
 
 using LinearAlgebra, Random, SparseArrays
 
-const SKETCH_TYPES = (GaussianSketch, SparseSignSketch)
+const SKETCH_TYPES = (GaussianSketch, SparseSignSketch, HadamardSketch)
 const ELTYPES = (Float32, Float64, ComplexF64, BigFloat)
 
 # Products are compared with Matrix(S) * A in the same precision. Each entry of either result is
@@ -118,7 +118,8 @@ close_to(X, Y, S, A) = norm(X - Y) <= 2 * size(S, 2) * eps(real(eltype(X))) * no
         @test_throws ArgumentError SparseSignSketch(5, 10; k = 6, seed = 1)
     end
 
-    @testset "$Sk: in-place products do not allocate" for Sk in SKETCH_TYPES
+    # HadamardSketch: mul! allocates its scratch by design; sketch! is tested in trig.jl.
+    @testset "$Sk: in-place products do not allocate" for Sk in (GaussianSketch, SparseSignSketch)
         allocs_left(B, S, A) = @allocated mul!(B, S, A)
         allocs_right(B, A, Sa) = @allocated mul!(B, A, Sa)
         allocs_left5(B, S, A) = @allocated mul!(B, S, A, 2.0, 0.5)

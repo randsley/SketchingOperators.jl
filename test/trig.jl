@@ -149,3 +149,99 @@ end
         @test_throws ArgumentError HadamardSketch(4, 10; seed = -1)
     end
 end
+
+# Products against an accurate reference. Rounding (see the _fwht! docstring): per column,
+# ‖fl(HDx) − HDx‖ ≤ log₂(m̃)·u·‖HDx‖ = log₂(m̃)·u·√m̃·‖x‖; sampling d of the m̃ entries keeps at most
+# all of that error, and scaling by α/√d and adding to βB costs three more roundings, so
+# ‖fl(B) − B‖ ≤ (log₂(m̃) + 3)·u·(√(m̃/d)·|α|·‖A‖ + |β|·‖B₀‖) to first order. The test allows eps = 2u
+# in place of u.
+srht_tol(S, T, α, A, β, B0) =
+    (log2(S.mpad) + 3) * eps(real(T)) * (sqrt(S.mpad / S.d) * abs(α) * norm(A) + abs(β) * norm(B0))
+
+# The same sketch with entries in extended precision (the random draws do not depend on T).
+reference_matrix(S::HadamardSketch) = Matrix(HadamardSketch(Complex{BigFloat}, size(S)...; seed = S.seed))
+widen_any(x) = Complex{BigFloat}.(x)
+
+@testset "HadamardSketch: products" begin
+    @testset "$T, m = $m" for T in (Float32, Float64, ComplexF64, BigFloat), m in (1, 64, 100)
+        rng = Xoshiro(m)
+        d = min(9, nextpow(2, m))
+        n, p = 37, 21                       # 37 = 16 + 16 + 5 columns: full and partial blocks
+        S = HadamardSketch(T, d, m; seed = 5)
+        A, C, x = randn(rng, T, m, n), randn(rng, T, p, m), randn(rng, T, m)
+        As = sparse(A .* (rand(rng, m, n) .< 0.3))
+        Cs = sparse(C .* (rand(rng, p, m) .< 0.3))
+        α, β = T(2), T(-1) / 2
+        B0, C0 = randn(rng, T, d, n), randn(rng, T, p, d)
+        At = copy(transpose(A))'
+
+        # Products in T (BigFloat at its default precision), tolerance from eps(T) at that precision.
+        results = (
+            (S * A, A, 1, 0, B0, M -> M * widen_any(A)),
+            (S * x, x, 1, 0, B0, M -> M * widen_any(x)),
+            (S * As, As, 1, 0, B0, M -> M * widen_any(Matrix(As))),
+            (S * At, A, 1, 0, B0, M -> M * widen_any(At)),
+            (C * S', C, 1, 0, C0, M -> widen_any(C) * transpose(M)),        # S is real: Sᴴ = Sᵀ
+            (Cs * S', Cs, 1, 0, C0, M -> widen_any(Matrix(Cs)) * transpose(M)),
+            (mul!(copy(B0), S, A, α, β), A, α, β, B0, M -> α * M * widen_any(A) + β * widen_any(B0)),
+            (mul!(copy(C0), C, S', α, β), C, α, β, C0,
+             M -> α * widen_any(C) * transpose(M) + β * widen_any(C0)),
+        )
+        tols = [srht_tol(S, T, α_, In, β_, Bin) for (_, In, α_, β_, Bin, _) in results]
+        errs = setprecision(BigFloat, 512) do
+            M = reference_matrix(S)
+            [norm(widen_any(X) - ref(M)) for (X, _, _, _, _, ref) in results]
+        end
+        @test all(errs .<= tols)
+
+        @test S * A isa Matrix{T} && S * x isa Vector{T} && S * As isa Matrix{T} && C * S' isa Matrix{T}
+        if T <: AbstractFloat || T <: Complex              # β = 0 overwrites NaN
+            @test !any(isnan, mul!(fill(T(NaN), d, n), S, A, α, false))
+            @test !any(isnan, mul!(fill(T(NaN), p, d), C, S', α, false))
+        end
+    end
+
+    @testset "workspaces of any width give the same result" begin
+        S = HadamardSketch(12, 300; seed = 8)
+        A, C = randn(Xoshiro(1), 300, 40), randn(Xoshiro(2), 33, 300)
+        B, D = S * A, C * S'
+        for w in (1, 3, 16)                               # block widths 1, 3, 16
+            ws = sketch_workspace(S, randn(300, w))
+            @test sketch!(zeros(12, 40), S, A, ws) == B   # same operations per column: bitwise
+            @test sketch!(zeros(33, 12), C, S', ws) == D
+        end
+    end
+
+    @testset "sketch! does not allocate" begin
+        S = HadamardSketch(20, 500; seed = 3)
+        A, B = randn(500, 20), zeros(20, 20)
+        C, D = randn(18, 500), zeros(18, 20)
+        x, y = randn(500), zeros(20)
+        As = sprandn(Xoshiro(1), 500, 20, 0.05)
+        Cs = sprandn(Xoshiro(2), 18, 500, 0.05)
+        ws = sketch_workspace(S, A)
+        a4(B, S, A, ws) = @allocated sketch!(B, S, A, ws)
+        a6(B, S, A, ws) = @allocated sketch!(B, S, A, ws, 2.0, 0.5)
+        for _ in 1:2
+            a4(B, S, A, ws); a6(B, S, A, ws); a4(y, S, x, ws); a4(D, C, S', ws)
+            a4(B, S, As, ws); a4(D, Cs, S', ws)
+        end
+        @test a4(B, S, A, ws) == 0
+        @test a6(B, S, A, ws) == 0
+        @test a4(y, S, x, ws) == 0
+        @test a4(D, C, S', ws) == 0
+        @test a4(B, S, As, ws) == 0
+        @test a4(D, Cs, S', ws) == 0
+    end
+
+    @testset "errors" begin
+        S = HadamardSketch(8, 200; seed = 1)
+        ws_other = sketch_workspace(HadamardSketch(8, 100; seed = 1), randn(100, 2))   # m̃ = 128
+        @test_throws ArgumentError sketch!(zeros(8, 2), S, randn(200, 2), ws_other)
+        ws32 = sketch_workspace(HadamardSketch(Float32, 8, 200; seed = 1), randn(Float32, 200, 2))
+        @test_throws ArgumentError sketch!(zeros(8, 2), S, randn(200, 2), ws32)
+        @test_throws DimensionMismatch S * randn(199, 2)
+        @test_throws DimensionMismatch randn(3, 199) * S'
+        @test_throws ArgumentError S * randn(Float32, 200, 2)
+    end
+end

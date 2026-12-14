@@ -133,3 +133,182 @@ function Base.Matrix(S::HadamardSketch{T}) where {T}
     end
     return M
 end
+
+"""
+    HadamardWorkspace{T}
+
+Scratch memory for products with a [`HadamardSketch`](@ref): an `m̃ × nb` matrix, which holds a
+block of `nb` padded columns of `A` (or rows, for right sketching) while they are transformed.
+Get one from [`sketch_workspace`](@ref); `nb` is at most 16, so it takes at most
+`16 m̃` elements of type `T`.
+"""
+struct HadamardWorkspace{T}
+    X::Matrix{T}
+end
+
+_workspace(S::HadamardSketch{T}, w::Integer) where {T} =
+    HadamardWorkspace{T}(Matrix{T}(undef, S.mpad, _workspace_width(w)))
+
+# A HadamardSketch needs scratch: NoWorkspace is a mistake here, not a request to allocate.
+_sketch_left!(B, S::HadamardSketch, A, ws::NoWorkspace, α, β) = _workspace_mismatch(S, ws)
+_sketch_right!(B, A, Sa::AdjointSketch{<:Any,<:HadamardSketch}, ws::NoWorkspace, α, β) =
+    _workspace_mismatch(Sa.parent, ws)
+
+# ---------------------------------------------------------------------------------------------
+# Products. Every product works in blocks of nb = size(ws.X, 2) columns of A (left) or rows of
+# A (right): copy the block into the scratch with the signs D applied and zero padding E,
+# transform the columns of the scratch (H), and add the sampled rows R, scaled by α/√d, to B.
+# Cost per column or row of A: m copies, m̃ log₂ m̃ additions, d gathers.
+
+# mul! allocates the workspace on every call (documented; sketch! is the allocation-free path).
+@inline function LinearAlgebra.mul!(B::AbstractVecOrMat, S::HadamardSketch, A::AbstractVecOrMat,
+                                    α::Number, β::Number)
+    _check_left(B, S, A)
+    return _sketch_left!(B, S, A, sketch_workspace(S, A), α, β)
+end
+
+@inline function LinearAlgebra.mul!(B::AbstractMatrix, A::AbstractMatrix,
+                                    Sa::AdjointSketch{<:Any,<:HadamardSketch}, α::Number, β::Number)
+    _check_right(B, A, Sa.parent)
+    return _sketch_right!(B, A, Sa, sketch_workspace(A, Sa), α, β)
+end
+
+function _check_workspace(S::HadamardSketch, ws::HadamardWorkspace)
+    size(ws.X, 1) == S.mpad || throw(ArgumentError(
+        "workspace has $(size(ws.X, 1)) rows but sketch needs m̃ = $(S.mpad); " *
+        "get one from sketch_workspace(S, A)"))
+    return nothing
+end
+
+# Scale applied to the gathered entries: α/√d.
+_hadamard_scale(S::HadamardSketch{T}, α) where {T} = inv(sqrt(real(T)(S.d))) * α
+
+function _sketch_left!(B, S::HadamardSketch{T}, A, ws::HadamardWorkspace{T}, α, β) where {T}
+    _check_left(B, S, A)
+    _check_workspace(S, ws)
+    _scale!(B, β)
+    X, v = ws.X, _hadamard_scale(S, α)
+    nb, n = size(X, 2), size(A, 2)
+    for c0 in 1:nb:n
+        w = min(nb, n - c0 + 1)
+        Xb = view(X, :, 1:w)
+        _load_columns!(Xb, S, A, c0)
+        _fwht!(Xb)
+        _gather_left!(B, Xb, S, c0, v)
+    end
+    return B
+end
+
+function _sketch_right!(B, A, Sa::AdjointSketch{T,<:HadamardSketch{T}}, ws::HadamardWorkspace{T},
+                        α, β) where {T}
+    S = Sa.parent
+    _check_right(B, A, S)
+    _check_workspace(S, ws)
+    _scale!(B, β)
+    X, v = ws.X, _hadamard_scale(S, α)
+    nb, p = size(X, 2), size(A, 1)
+    for r0 in 1:nb:p
+        w = min(nb, p - r0 + 1)
+        Xb = view(X, :, 1:w)
+        _load_rows!(Xb, S, A, r0)
+        _fwht!(Xb)
+        _gather_right!(B, Xb, S, r0, v)
+    end
+    return B
+end
+
+# Xb[:, i] = E D A[:, c0 + i - 1]: signs applied, zero padding below row m.
+function _load_columns!(Xb, S::HadamardSketch, A::AbstractVecOrMat, c0)
+    m, neg = S.m, S.negate
+    @inbounds for i in axes(Xb, 2)
+        c = c0 + i - 1
+        for j in 1:m
+            a = A[j, c]
+            Xb[j, i] = neg[j] ? -a : a
+        end
+        for j in (m + 1):size(Xb, 1)
+            Xb[j, i] = zero(eltype(Xb))
+        end
+    end
+    return Xb
+end
+
+# Sparse A: zero the block, then scatter the nonzeros. O(m̃ w + nnz of the block's columns).
+function _load_columns!(Xb, S::HadamardSketch, A::AbstractSparseMatrixCSC, c0)
+    fill!(Xb, zero(eltype(Xb)))
+    rv, nz, neg = rowvals(A), nonzeros(A), S.negate
+    @inbounds for i in axes(Xb, 2), q in nzrange(A, c0 + i - 1)
+        j, a = rv[q], nz[q]
+        Xb[j, i] = neg[j] ? -a : a
+    end
+    return Xb
+end
+
+# Xb[:, i] = E D A[r0 + i - 1, :]ᵀ (no conjugation: S is real, so A Sᴴ = A Sᵀ). The inner loop
+# runs down a column of A, so A is read contiguously.
+function _load_rows!(Xb, S::HadamardSketch, A::AbstractMatrix, r0)
+    m, neg, w = S.m, S.negate, size(Xb, 2)
+    @inbounds for j in 1:m
+        s = neg[j]
+        for i in 1:w
+            a = A[r0 + i - 1, j]
+            Xb[j, i] = s ? -a : a
+        end
+    end
+    @inbounds for i in 1:w, j in (m + 1):size(Xb, 1)
+        Xb[j, i] = zero(eltype(Xb))
+    end
+    return Xb
+end
+
+# Sparse A: per column of A, find the block's rows among its sorted row indices by binary search.
+# O(m̃ w + m log(nnz per column) + nnz of the block's rows) per block.
+function _load_rows!(Xb, S::HadamardSketch, A::AbstractSparseMatrixCSC, r0)
+    fill!(Xb, zero(eltype(Xb)))
+    rv, nz, neg = rowvals(A), nonzeros(A), S.negate
+    r1 = r0 + size(Xb, 2) - 1
+    @inbounds for j in 1:S.m
+        rng = nzrange(A, j)
+        q = _first_at_least(rv, r0, first(rng), last(rng))
+        while q <= last(rng) && rv[q] <= r1
+            a = nz[q]
+            Xb[j, rv[q] - r0 + 1] = neg[j] ? -a : a
+            q += 1
+        end
+    end
+    return Xb
+end
+
+# First index q in lo:hi with v[q] ≥ x (v sorted on lo:hi), or hi + 1 if none.
+function _first_at_least(v, x, lo::Int, hi::Int)
+    @inbounds while lo <= hi
+        mid = (lo + hi) >>> 1
+        if v[mid] < x
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return lo
+end
+
+# B[k, c0 + i - 1] += v · Xb[rows[k], i].
+function _gather_left!(B, Xb, S::HadamardSketch, c0, v)
+    rows = S.rows
+    @inbounds for i in axes(Xb, 2)
+        c = c0 + i - 1
+        for (k, r) in enumerate(rows)
+            B[k, c] += Xb[r, i] * v
+        end
+    end
+    return B
+end
+
+# B[r0 + i - 1, k] += v · Xb[rows[k], i]: the inner loop runs down a column of B.
+function _gather_right!(B, Xb, S::HadamardSketch, r0, v)
+    rows = S.rows
+    @inbounds for (k, r) in enumerate(rows), i in axes(Xb, 2)
+        B[r0 + i - 1, k] += Xb[r, i] * v
+    end
+    return B
+end

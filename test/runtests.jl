@@ -13,4 +13,5 @@ using JET
     include("interface.jl")
     include("statistics.jl")
     include("trig.jl")
+    include("workspace.jl")
 end
