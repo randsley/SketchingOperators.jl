@@ -83,6 +83,76 @@ end
     return x
 end
 
+# The same transform, with up to `ntasks` tasks working on the one vector: the chunk stages are
+# split over chunks, each whole-vector pass over its butterflies. Each butterfly is the same
+# operation as in _fwht!(x), so the result is bitwise the same. Used when one transform vector per
+# task would not fit in cache (see _cols_in_parallel).
+function _fwht!(x::AbstractVector, ntasks::Int)
+    ntasks <= 1 && return _fwht!(x)
+    Base.require_one_based_indexing(x)
+    n = length(x)
+    _check_pow2(n)
+    L = min(n, _fwht_chunk(eltype(x)))
+    _foreach_chunk(1:(n ÷ L), ntasks) do cs, _
+        for c in cs
+            _fwht_stages!(x, (c - 1) * L, L, 1)
+        end
+    end
+    h = L
+    while h < n
+        if 4h <= n
+            _fwht_pass!(_fwht_radix4_part!, x, h, n ÷ 4, ntasks)
+            h *= 4
+        else
+            _fwht_pass!(_fwht_radix2_part!, x, h, n ÷ 2, ntasks)
+            h *= 2
+        end
+    end
+    return x
+end
+
+# One whole-vector pass of nq butterflies at stride h, split over tasks. A separate function so
+# that the closure captures h as an argument; capturing the loop variable above would box it.
+function _fwht_pass!(part!::F, x, h::Int, nq::Int, ntasks::Int) where {F}
+    _foreach_chunk(0:(nq - 1), ntasks; align = _line_items(eltype(x))) do qs, _
+        part!(x, h, qs)
+    end
+    return x
+end
+
+# Butterflies qs of a radix-4 pass at stride h: butterfly q is offset j = q mod h in group
+# g = q ÷ h, i.e. entries g·4h + j + 1 + {0, h, 2h, 3h}.
+function _fwht_radix4_part!(x, h::Int, qs::UnitRange{Int})
+    @inbounds for g in (first(qs) ÷ h):(last(qs) ÷ h)
+        j0 = max(first(qs), g * h) - g * h
+        j1 = min(last(qs), g * h + h - 1) - g * h
+        base = g * 4h + 1
+        @simd for j in (base + j0):(base + j1)
+            a, b, c, e = x[j], x[j + h], x[j + 2h], x[j + 3h]
+            a1, b1, c1, e1 = a + b, a - b, c + e, c - e
+            x[j] = a1 + c1
+            x[j + h] = b1 + e1
+            x[j + 2h] = a1 - c1
+            x[j + 3h] = b1 - e1
+        end
+    end
+    return x
+end
+
+function _fwht_radix2_part!(x, h::Int, qs::UnitRange{Int})
+    @inbounds for g in (first(qs) ÷ h):(last(qs) ÷ h)
+        j0 = max(first(qs), g * h) - g * h
+        j1 = min(last(qs), g * h + h - 1) - g * h
+        base = g * 2h + 1
+        @simd for j in (base + j0):(base + j1)
+            a, b = x[j], x[j + h]
+            x[j] = a + b
+            x[j + h] = a - b
+        end
+    end
+    return x
+end
+
 function _check_pow2(n::Integer)
     (n >= 1 && ispow2(n)) ||
         throw(ArgumentError("transform length must be a power of 2; got $n"))
@@ -203,26 +273,29 @@ end
 """
     HadamardWorkspace{T}
 
-Scratch memory for products with a [`HadamardSketch`](@ref): a vector `x` of length `m̃`, in which
-one padded column of `A` (or row, for right sketching) is placed and transformed, and for right
-sketching an `m × nb` buffer `X` for a block of `nb` rows of `A`, copied with the signs applied.
-Get one from [`sketch_workspace`](@ref): for left sketching `nb = 1`, for right sketching
-`nb = min(16, p)` for `A` with `p` rows; so at most `m̃ + 16 m` elements of type `T`.
+Scratch memory for products with a [`HadamardSketch`](@ref): for each task, a vector of length
+`m̃` in which one padded column of `A` (or row, for right sketching) is placed and transformed; and
+for right sketching an `m × nb` buffer for a block of `nb` rows of `A`, copied with the signs
+applied. Get one from [`sketch_workspace`](@ref): for left sketching `nb = 1`, for right sketching
+`nb = min(16, p)` for `A` with `p` rows; so `ntasks · m̃ + nb · m` elements of type `T` (at
+`m = 10⁶`, Float64, 8 tasks, right sketching: 67 MB + 128 MB).
 
 Right sketching copies rows of `A`, which are strided in memory; copying a block of rows at a
-time reads more of each cache line. Each row is then placed at its random positions in `x` (see
-[`HadamardSketch`](@ref)) and transformed on its own, so the random access stays within one
-vector of `m̃` entries. Left sketching places each column of `A` in `x` directly.
+time reads more of each cache line. Each row is then placed at its random positions in a
+transform vector (see [`HadamardSketch`](@ref)) and transformed on its own, so the random access
+stays within one vector of `m̃` entries. Left sketching places each column of `A` directly.
 """
 struct HadamardWorkspace{T}
-    x::Vector{T}   # m̃: one padded column or row, transformed in place
-    X::Matrix{T}   # m × nb: a block of rows of A, signs applied (right sketching)
+    xs::Vector{Vector{T}}   # one length-m̃ vector per task: a padded column or row, transformed
+    X::Matrix{T}            # m × nb: a block of rows of A, signs applied (right sketching)
 end
 
-_left_workspace(S::HadamardSketch{T}, n::Integer) where {T} =
-    HadamardWorkspace{T}(Vector{T}(undef, S.mpad), Matrix{T}(undef, S.m, 1))
-_right_workspace(S::HadamardSketch{T}, p::Integer) where {T} =
-    HadamardWorkspace{T}(Vector{T}(undef, S.mpad), Matrix{T}(undef, S.m, clamp(Int(p), 1, 16)))
+_hadamard_xs(S::HadamardSketch{T}, ntasks::Int) where {T} = [Vector{T}(undef, S.mpad) for _ in 1:ntasks]
+
+_left_workspace(S::HadamardSketch{T}, n::Integer, ntasks::Int) where {T} =
+    HadamardWorkspace{T}(_hadamard_xs(S, ntasks), Matrix{T}(undef, S.m, 1))
+_right_workspace(S::HadamardSketch{T}, p::Integer, ntasks::Int) where {T} =
+    HadamardWorkspace{T}(_hadamard_xs(S, ntasks), Matrix{T}(undef, S.m, clamp(Int(p), 1, 16)))
 
 # A HadamardSketch needs scratch: NoWorkspace is a mistake here, not a request to allocate.
 _sketch_left!(B, S::HadamardSketch, A, ws::NoWorkspace, α, β) = _workspace_mismatch(S, ws)
@@ -248,43 +321,96 @@ end
 end
 
 function _check_workspace(S::HadamardSketch, ws::HadamardWorkspace)
-    (length(ws.x) == S.mpad && size(ws.X, 1) == S.m && size(ws.X, 2) >= 1) ||
-        throw(ArgumentError("workspace is for another sketch size (x of length $(length(ws.x)), " *
-                            "X of size $(size(ws.X))); get one from sketch_workspace(S, A)"))
+    (!isempty(ws.xs) && all(x -> length(x) == S.mpad, ws.xs) && size(ws.X, 1) == S.m &&
+     size(ws.X, 2) >= 1) ||
+        throw(ArgumentError("workspace is for another sketch size; get one from " *
+                            "sketch_workspace(S, A)"))
     return nothing
 end
 
 # Scale applied to the gathered entries: α/√d.
 _hadamard_scale(S::HadamardSketch{T}, α) where {T} = inv(sqrt(real(T)(S.d))) * α
 
+# Work of one transform, in elementary operations, for _ntasks.
+_hadamard_work(S::HadamardSketch) = S.mpad * max(1, trailing_zeros(S.mpad))
+
+# Left: tasks take ranges of columns of A, each with its own transform vector.
 function _sketch_left!(B, S::HadamardSketch{T}, A, ws::HadamardWorkspace{T}, α, β) where {T}
     _check_left(B, S, A)
     _check_workspace(S, ws)
+    nt = min(length(ws.xs), _ntasks(_hadamard_work(S) * size(A, 2)))
+    return _hadamard_left!(B, S, A, ws, α, β, nt)
+end
+
+# Two ways to use several tasks: each task transforms its own columns (rows), with its own vector
+# x; or all tasks share one transform at a time. The first has no synchronisation but needs
+# ntasks vectors of m̃ entries in cache at once: at m̃ = 2¹⁸ (2 MB) on an Apple M1, 4 tasks gave
+# 3.6× on the left product, at m̃ = 2²⁰ (8 MB) none (4 × 8 MB overflows the 12 MB L2 the
+# performance cores share). Both give bitwise the same result.
+const _HADAMARD_CACHE_BUDGET = 8 << 20   # bytes
+
+_cols_in_parallel(S::HadamardSketch{T}, ntasks::Int) where {T} =
+    ntasks * S.mpad * sizeof(T) <= _HADAMARD_CACHE_BUDGET
+
+function _hadamard_left!(B, S::HadamardSketch, A, ws::HadamardWorkspace, α, β, ntasks::Int)
     _scale!(B, β)
-    x, v = ws.x, _hadamard_scale(S, α)
-    for c in axes(A, 2)
-        _place_column!(x, S, A, c)
-        _fwht!(x)
-        _gather!(B, c, x, S, v, Val(:left))
+    v = _hadamard_scale(S, α)
+    if ntasks == 1 || _cols_in_parallel(S, ntasks)
+        _foreach_chunk(axes(A, 2), ntasks) do cols, t
+            xt = ws.xs[t]      # not `x`: that name is local to the function too, and would be shared
+            for c in cols
+                _place_column!(xt, S, A, c)
+                _fwht!(xt)
+                _gather!(B, c, xt, S, v, Val(:left))
+            end
+        end
+    else
+        x = ws.xs[1]
+        for c in axes(A, 2)
+            _place_column!(x, S, A, c, ntasks)
+            _fwht!(x, ntasks)
+            _gather!(B, c, x, S, v, Val(:left))
+        end
     end
     return B
 end
 
+# Right: per block of rows of A, tasks first copy ranges of columns of A into the shared buffer,
+# then transform ranges of the block's rows, each with its own transform vector.
 function _sketch_right!(B, A, Sa::AdjointSketch{T,<:HadamardSketch{T}}, ws::HadamardWorkspace{T},
                         α, β) where {T}
     S = Sa.parent
     _check_right(B, A, S)
     _check_workspace(S, ws)
+    nt = min(length(ws.xs), _ntasks(_hadamard_work(S) * size(A, 1)))
+    return _hadamard_right!(B, A, S, ws, α, β, nt)
+end
+
+function _hadamard_right!(B, A, S::HadamardSketch, ws::HadamardWorkspace, α, β, ntasks::Int)
     _scale!(B, β)
-    x, X, v = ws.x, ws.X, _hadamard_scale(S, α)
+    X, v = ws.X, _hadamard_scale(S, α)
     nb, p = size(X, 2), size(A, 1)
     for r0 in 1:nb:p
         w = min(nb, p - r0 + 1)
-        _copy_rows!(X, S, A, r0, w)
-        for i in 1:w
-            _place!(x, S, view(X, :, i))
-            _fwht!(x)
-            _gather!(B, r0 + i - 1, x, S, v, Val(:right))
+        _foreach_chunk(1:S.m, ntasks; align = _ROW_TILE) do js, _
+            _copy_rows!(X, S, A, r0, w, js)
+        end
+        if ntasks == 1 || _cols_in_parallel(S, ntasks)
+            _foreach_chunk(1:w, ntasks) do is, t
+                xt = ws.xs[t]  # not `x`: that name is local to the function too, and would be shared
+                for i in is
+                    _place!(xt, S, view(X, :, i))
+                    _fwht!(xt)
+                    _gather!(B, r0 + i - 1, xt, S, v, Val(:right))
+                end
+            end
+        else
+            x = ws.xs[1]
+            for i in 1:w
+                _place!(x, S, view(X, :, i), ntasks)
+                _fwht!(x, ntasks)
+                _gather!(B, r0 + i - 1, x, S, v, Val(:right))
+            end
         end
     end
     return B
@@ -304,6 +430,43 @@ function _place!(x, S::HadamardSketch, a)
     end
     return x
 end
+
+# Placement with several tasks: zero x by ranges, then scatter by ranges of the input. The
+# positions are distinct, so tasks never write the same entry.
+function _place!(x, S::HadamardSketch, a, ntasks::Int)
+    if S.m < S.mpad
+        _foreach_chunk(eachindex(x), ntasks; align = _line_items(eltype(x))) do is, _
+            fill!(view(x, is), zero(eltype(x)))
+        end
+    end
+    pos = S.pos
+    _foreach_chunk(1:S.m, ntasks) do js, _
+        @inbounds for j in js
+            x[pos[j]] = a[j]
+        end
+    end
+    return x
+end
+
+function _place_column!(x, S::HadamardSketch, A::AbstractVecOrMat, c, ntasks::Int)
+    if S.m < S.mpad
+        _foreach_chunk(eachindex(x), ntasks; align = _line_items(eltype(x))) do is, _
+            fill!(view(x, is), zero(eltype(x)))
+        end
+    end
+    neg, pos = S.negate, S.pos
+    _foreach_chunk(1:S.m, ntasks) do js, _
+        @inbounds for j in js
+            a = A[j, c]
+            x[pos[j]] = neg[j] ? -a : a
+        end
+    end
+    return x
+end
+
+# Sparse A: few entries; placing them is cheap next to the transform.
+_place_column!(x, S::HadamardSketch, A::AbstractSparseMatrixCSC, c, ntasks::Int) =
+    _place_column!(x, S, A, c)
 
 # x = P D A[:, c].
 function _place_column!(x, S::HadamardSketch, A::AbstractVecOrMat, c)
@@ -334,10 +497,10 @@ end
 # 5 %).
 const _ROW_TILE = 256
 
-function _copy_rows!(X, S::HadamardSketch, A::AbstractMatrix, r0, w)
-    m, neg = S.m, S.negate
-    @inbounds for j0 in 1:_ROW_TILE:m
-        j1 = min(j0 + _ROW_TILE - 1, m)
+function _copy_rows!(X, S::HadamardSketch, A::AbstractMatrix, r0, w, js::UnitRange{Int})
+    neg = S.negate
+    @inbounds for j0 in first(js):_ROW_TILE:last(js)
+        j1 = min(j0 + _ROW_TILE - 1, last(js))
         for i in 1:w
             r = r0 + i - 1
             for j in j0:j1
@@ -349,13 +512,13 @@ function _copy_rows!(X, S::HadamardSketch, A::AbstractMatrix, r0, w)
     return X
 end
 
-# Sparse A: zero the block, then per column of A find the block's rows among its sorted row
-# indices by binary search. O(m w + m log(nnz per column) + nnz of the block's rows).
-function _copy_rows!(X, S::HadamardSketch, A::AbstractSparseMatrixCSC, r0, w)
-    fill!(view(X, :, 1:w), zero(eltype(X)))
+# Sparse A: zero the block's rows js, then per column j of A find the block's rows among its
+# sorted row indices by binary search. O(|js| w + |js| log(nnz per column) + nnz found).
+function _copy_rows!(X, S::HadamardSketch, A::AbstractSparseMatrixCSC, r0, w, js::UnitRange{Int})
+    fill!(view(X, js, 1:w), zero(eltype(X)))
     rv, nz, neg = rowvals(A), nonzeros(A), S.negate
     r1 = r0 + w - 1
-    @inbounds for j in 1:S.m
+    @inbounds for j in js
         rng = nzrange(A, j)
         q = _first_at_least(rv, r0, first(rng), last(rng))
         while q <= last(rng) && rv[q] <= r1

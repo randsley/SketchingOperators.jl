@@ -16,9 +16,10 @@ usually with `d ≪ m`. It is deliberately not an `AbstractMatrix`: some operato
   `mul!(B, A, S', α, β)`. `S'` is an [`AdjointSketch`](@ref).
 - `Matrix(S)` materialises `S` (for tests and small problems).
 - Workspaces: [`sketch_workspace`](@ref) and [`sketch!`](@ref), the in-place products with
-  preallocated scratch memory. `sketch!` never allocates. `mul!` allocates nothing for
-  `GaussianSketch` and `SparseSignSketch`; for `HadamardSketch` it allocates its scratch on every
-  call, so use `sketch!` in loops.
+  preallocated scratch memory. `sketch!` allocates no arrays (see Threads). `mul!` allocates no
+  arrays for `GaussianSketch`, nor for `SparseSignSketch` except right sketching of an `A` with
+  few rows and `m > 2¹⁶` (partial sums, see [`SparseSignWorkspace`](@ref)); for `HadamardSketch`
+  it allocates its scratch on every call. Use `sketch!` in loops.
 
 `S`, `A` and `B` must share the element type `T`; otherwise an `ArgumentError` is thrown.
 
@@ -33,6 +34,17 @@ The same `(T, d, m, seed)` and keywords give the same sketch, whatever the threa
 one Julia version (Julia does not promise stable random streams across versions).
 
 Every sketch satisfies E[SᴴS] = I.
+
+# Threads
+
+Construction (Gaussian, sparse sign) and products (sparse sign, Hadamard) use Julia's threads
+(`julia -t N`) when the job is large enough to pay for them; Gaussian products use BLAS threads,
+set separately with `LinearAlgebra.BLAS.set_num_threads`. Sketches and products are bitwise the
+same for every thread count. Threaded, a call allocates only the bookkeeping of the tasks it
+spawns (a few hundred bytes per task; large Hadamard products spawn tasks for every column), never
+arrays; single-threaded or below the threshold it allocates nothing. Cap the number of tasks with the `ntasks` keyword of
+[`sketch_workspace`](@ref). Sketches are read-only after construction and can be shared between
+tasks; a workspace cannot be used by two calls at once.
 """
 abstract type AbstractSketch{T} end
 
@@ -164,22 +176,29 @@ end
 """
     NoWorkspace()
 
-The workspace of a sketch whose products need no scratch memory (`GaussianSketch`,
-`SparseSignSketch`): [`sketch_workspace`](@ref) returns it, and [`sketch!`](@ref) with it is
-`mul!`. Not exported; get it from `sketch_workspace`.
+The workspace of a product that needs no scratch memory (`GaussianSketch`; `SparseSignSketch`
+except right sketching of an `A` with few rows): [`sketch_workspace`](@ref) returns it, and
+[`sketch!`](@ref) with it is `mul!`. Not exported; get it from `sketch_workspace`.
 """
 struct NoWorkspace end
 
 """
-    sketch_workspace(S, A)
-    sketch_workspace(A, S')
+    sketch_workspace(S, A; ntasks = Threads.nthreads())
+    sketch_workspace(A, S'; ntasks = Threads.nthreads())
 
 Scratch memory for [`sketch!`](@ref) with the sketch `S`: for left sketching `S * A` in the first
 form, right sketching `A * S'` in the second. The shape of `A` and the direction only size the
 workspace; it then serves any later product with `S`, left or right, whatever the size of `A`,
 though a workspace made for one direction may be slower in the other (for `HadamardSketch`, a
 left workspace holds one padded column and a right one up to 16, see [`HadamardWorkspace`](@ref)).
+One exception: for right sketching with a `SparseSignSketch` and an `A` with few rows, the
+workspace holds partial sums for at most as many rows as the `A` it was made for (see
+[`SparseSignWorkspace`](@ref)).
 Its element type is `eltype(S)`.
+
+`ntasks` caps the number of tasks that [`sketch!`](@ref) uses with this workspace (a sketch that
+needs scratch memory keeps one buffer per task); `ntasks = 1` makes it single-threaded. Results do
+not depend on it. A workspace must not be used by two calls at the same time.
 
 Sketches that need no scratch memory return a `NoWorkspace()`, so generic code can always call
 `sketch_workspace` and `sketch!`.
@@ -194,13 +213,20 @@ julia> sketch!(zeros(8, 3), S, A, ws) == S * A
 true
 ```
 """
-sketch_workspace(S::AbstractSketch, A::AbstractVecOrMat) = _left_workspace(S, size(A, 2))
-sketch_workspace(A::AbstractMatrix, Sa::AdjointSketch) = _right_workspace(Sa.parent, size(A, 1))
+sketch_workspace(S::AbstractSketch, A::AbstractVecOrMat; ntasks::Integer = Threads.nthreads()) =
+    _left_workspace(S, size(A, 2), _check_ntasks(ntasks))
+sketch_workspace(A::AbstractMatrix, Sa::AdjointSketch; ntasks::Integer = Threads.nthreads()) =
+    _right_workspace(Sa.parent, size(A, 1), _check_ntasks(ntasks))
 
-# Workspace for a sketch, for left sketching of n columns or right sketching of p rows. Sketches
-# that need scratch memory override these.
-_left_workspace(::AbstractSketch, n::Integer) = NoWorkspace()
-_right_workspace(::AbstractSketch, p::Integer) = NoWorkspace()
+function _check_ntasks(ntasks::Integer)
+    ntasks >= 1 || throw(ArgumentError("ntasks must be at least 1; got $ntasks"))
+    return Int(ntasks)
+end
+
+# Workspace for a sketch, for left sketching of n columns or right sketching of p rows, with
+# scratch for up to `ntasks` tasks. Sketches that need scratch memory override these.
+_left_workspace(::AbstractSketch, n::Integer, ntasks::Int) = NoWorkspace()
+_right_workspace(::AbstractSketch, p::Integer, ntasks::Int) = NoWorkspace()
 
 """
     sketch!(B, S, A, ws, α = true, β = false) -> B
@@ -208,9 +234,11 @@ _right_workspace(::AbstractSketch, p::Integer) = NoWorkspace()
 
 `B = α S A + β B` (left sketching) or `B = α A Sᴴ + β B` (right sketching), using the workspace
 `ws` from [`sketch_workspace`](@ref) for scratch memory. Same meaning and argument checks as the
-corresponding `mul!`, but never allocates, also for sketches whose `mul!` must allocate scratch
-(`HadamardSketch`). A workspace made for another sketch type, element type or input length
-throws an `ArgumentError`.
+corresponding `mul!`, but allocates no arrays, also for sketches whose `mul!` must allocate
+scratch (`HadamardSketch`): single-threaded it allocates nothing, threaded only the bookkeeping of
+its tasks (see [`AbstractSketch`](@ref)). Uses at most as many tasks as the workspace was made
+for. A workspace made for another sketch type, element type or input length throws an
+`ArgumentError`.
 """
 @inline sketch!(B::AbstractVecOrMat, S::AbstractSketch, A::AbstractVecOrMat, ws,
                 α::Number = true, β::Number = false) = _sketch_left!(B, S, A, ws, α, β)

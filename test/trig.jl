@@ -84,6 +84,12 @@ fwht_tol(T, n, ref) = log2(n) * eps(real(T)) * norm(ref)
         end
         x = BigFloat.(randn(Xoshiro(1), 2^9))
         @test _fwht!(copy(x)) == fwht_naive!(copy(x))
+        # The shared-vector parallel transform: same bits for any task count, sizes with and
+        # without a final radix-2 pass (odd and even numbers of whole-vector stages).
+        for k in (12, 13, 14, 15, 17), nt in (1, 2, 3, 8)
+            x = randn(Xoshiro(k), 2^k)
+            @test _fwht!(copy(x), nt) == fwht_naive!(copy(x))
+        end
         @test SketchingOperators._fwht_chunk(Float64) == 4096
         @test SketchingOperators._fwht_chunk(ComplexF64) == 2048
     end

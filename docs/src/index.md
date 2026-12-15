@@ -46,11 +46,13 @@ is not an `AbstractMatrix`, so it never falls back to slow element-by-element ma
 `S`, `A` and `B` must share one element type: `Float32`, `Float64`, complex and `BigFloat`
 all work.
 
-`sketch!` never allocates. `mul!` does not allocate for [`GaussianSketch`](@ref) and
-[`SparseSignSketch`](@ref), which need no scratch memory (their workspace is empty).
-[`HadamardSketch`](@ref) needs scratch, `m̃ + m` elements for left sketching and up to
-`m̃ + 16 m` for right sketching: its `mul!` allocates it on every call, so code that sketches repeatedly should make one workspace and call
-`sketch!`:
+`sketch!` allocates no arrays. `mul!` allocates no arrays for [`GaussianSketch`](@ref), nor
+for [`SparseSignSketch`](@ref) except in one case: right sketching `A * S'` with `m > 2¹⁶` and an
+`A` with few rows sums partial products of groups of columns of `S`, so that threads can share
+the work, and `mul!` allocates them (at most 16 MB; see [`SparseSignWorkspace`](@ref SketchingOperators.SparseSignWorkspace)).
+[`HadamardSketch`](@ref) needs scratch, `m̃` elements per task plus `m` for left sketching or up
+to `16 m` for right sketching: its `mul!` allocates it on every call, so code that sketches
+repeatedly should make one workspace and call `sketch!`:
 
 ```julia
 ws = sketch_workspace(S, A)
@@ -58,6 +60,30 @@ for A in blocks
     sketch!(B, S, A, ws)
 end
 ```
+
+## Threads
+
+Start Julia with several threads (`julia -t 4`) and construction (Gaussian, sparse sign) and
+products (sparse sign, Hadamard) use them when the job is large enough to pay for them. Gaussian
+products go through BLAS, whose threads are a separate setting
+(`LinearAlgebra.BLAS.set_num_threads`).
+
+- **Same results.** Sketches and products are bitwise the same for every number of threads: the
+  work is divided so that each output entry is computed by one task, in the same order.
+- **Allocation.** Threaded, a call allocates only the bookkeeping of the tasks it spawns (a few
+  hundred bytes each; Hadamard products too large for one transform vector per task spawn tasks
+  for every column), never arrays; single-threaded, or below the size threshold, it allocates
+  nothing.
+- **Control.** `sketch_workspace(S, A; ntasks = 4)` caps the tasks for products through that
+  workspace; `ntasks = 1` makes them single-threaded.
+- **Sharing.** A sketch is read-only after construction and can be used by several tasks at once;
+  a workspace cannot.
+- **Hybrid processors.** On processors with performance and efficiency cores, threads beyond the
+  performance cores can make large Hadamard products slower: on an Apple M1 (4 + 4 cores) at
+  `m = 10⁶`, 8 threads were slower than 4. Cap `ntasks` at the number of performance cores.
+
+Sparse sign left sketching divides the columns of `A` in blocks of 16, so it uses at most
+`⌈n/16⌉` tasks.
 
 ## Guarantees
 
