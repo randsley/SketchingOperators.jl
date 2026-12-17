@@ -23,7 +23,7 @@ single-threaded sketch code, `benchmark/acceptance_srht.jl`), at `m = 10⁶`, `n
 thread) and 0.32 s (Gaussian, four threads); right sketching 0.46, 0.16, 0.97 and 0.30 s.
 The Gaussian cost grows with `d` and the others' do not: at `m = 2¹⁶`, `d = 5000`, left
 sketching took 17 ms (SRHT), 82 ms (sparse sign) and 1.45 s (Gaussian, one thread). Memory at
-`m = 10⁶`, `d = 200`: 4.3 MB (SRHT), 136 MB (sparse sign), 1.6 GB (Gaussian).
+`m = 10⁶`, `d = 200`: 4.3 MB (SRHT), 32 MB (sparse sign; 136 MB before sign-only storage), 1.6 GB (Gaussian).
 
 ## Interface
 

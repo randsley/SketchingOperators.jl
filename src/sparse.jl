@@ -1,5 +1,11 @@
-# Sparse sign sketches (SASO / CountSketch-type), stored as SparseMatrixCSC and applied by
-# loops over the nonzeros, never densified.
+# Sparse sign sketches (SASO / CountSketch-type), applied by loops over the nonzeros, never
+# densified.
+#
+# Storage: every column has exactly k nonzeros, all ±1/√k, so S keeps only one Int32 per nonzero:
+# the row, signed with the sign of the entry (rows[(j - 1)k + i] = ±r), plus the scale 1/√k once.
+# No column pointers (column j owns entries (j - 1)k + 1 : jk). 4 bytes per nonzero instead of a
+# SparseMatrixCSC's 16 (Int64 row, Float64 value): at d = 200, m = 10⁶, k = 8, 32 MB instead of
+# 136 MB, and the products, which stream S, are memory-bound.
 
 """
     SparseSignSketch(T, d, m; k = min(8, d), seed)
@@ -10,9 +16,10 @@ distinct uniformly random rows, each equal to `±1/√k` with independent random
 E[SᴴS] = I. With `k = 1` it is CountSketch [Clarkson2013](@cite); `k > 1` gives OSNAP-type
 embeddings that tolerate a smaller `d` [Nelson2013](@cite).
 
-Requires `1 ≤ k ≤ d`. Building `S` costs O(km) (rows are drawn with Floyd's algorithm
+Requires `1 ≤ k ≤ d` and `d < 2³¹`. Building `S` costs O(km) (rows are drawn with Floyd's algorithm
 [Bentley1987](@cite)), and sketching an `m × n` matrix costs O(kmn), never O(dmn). `T` defaults
 to `Float64`. See [`AbstractSketch`](@ref) for the interface and the meaning of `seed`.
+`SparseArrays.sparse(S)` gives `S` as a `SparseMatrixCSC`.
 
 # Examples
 ```jldoctest
@@ -27,41 +34,52 @@ julia> size(S * ones(1000, 5))
 ```
 """
 struct SparseSignSketch{T} <: AbstractSketch{T}
-    S::SparseMatrixCSC{T,Int}
+    d::Int
+    m::Int
+    rows::Vector{Int32}   # ±row of each nonzero, column by column (see the top of this file)
+    scale::T              # 1/√k
     k::Int
     seed::UInt64
 end
+
+# Columns and entries of the storage.
+@inline _cols(S::SparseSignSketch, j) = ((j - 1) * S.k + 1):(j * S.k)
+@inline function _entry(S::SparseSignSketch, p)
+    q = @inbounds S.rows[p]
+    return Int(abs(q)), ifelse(q > 0, S.scale, -S.scale)
+end
+_nnz(S::SparseSignSketch) = S.k * S.m
 
 function SparseSignSketch(::Type{T}, d::Integer, m::Integer; k::Integer = min(8, d),
                           seed::Integer) where {T<:Number}
     _check_size(d, m)
     1 <= k <= d || throw(ArgumentError("need 1 ≤ k ≤ d = $d nonzeros per column; got k = $k"))
+    d <= typemax(Int32) || throw(ArgumentError("need d < 2³¹ (rows are stored as Int32); got d = $d"))
     s = _check_seed(seed)
     d, m, k = Int(d), Int(m), Int(k)
-    colptr = collect(1:k:(k * m + 1))
-    rowval = Vector{Int}(undef, k * m)
-    nzval = Vector{T}(undef, k * m)
-    _saso_fill!(rowval, nzval, d, m, k, s, _ntasks(k * m))
-    return SparseSignSketch{T}(SparseMatrixCSC(d, m, colptr, rowval, nzval), k, s)
+    rows = Vector{Int32}(undef, k * m)
+    _saso_fill!(rows, d, m, k, s, _ntasks(k * m))
+    return SparseSignSketch{T}(d, m, rows, T(inv(sqrt(real(T)(k)))), k, s)
 end
 
-# Rows and signs of every column: column j owns entries (j - 1)k + 1 : jk of rowval and nzval.
+# Signed rows of every column: column j owns entries (j - 1)k + 1 : jk of `rows`.
 # Block b of _GEN_BLOCK columns is generated from its own stream (see rng.jl), so blocks can be
-# spread over `ntasks` tasks; the result does not depend on `ntasks`.
-function _saso_fill!(rowval::Vector{Int}, nzval::Vector{T}, d::Int, m::Int, k::Int, seed::UInt64,
-                     ntasks::Int) where {T}
+# spread over `ntasks` tasks; the result does not depend on `ntasks`. Draws in the same order as
+# the earlier SparseMatrixCSC storage did (rows by Floyd, sorted, then one sign per row), so the same
+# seed gives the same sketch.
+function _saso_fill!(rows::Vector{Int32}, d::Int, m::Int, k::Int, seed::UInt64, ntasks::Int)
     seeds = _block_seeds(seed, cld(m, _GEN_BLOCK))
-    v = T(inv(sqrt(real(T)(k))))
     _foreach_chunk(eachindex(seeds), ntasks) do bs, _
         marked = falses(d)
+        col = Vector{Int}(undef, k)
         for b in bs
             rng = Xoshiro(seeds[b])
             for j in _block_columns(b, m)
-                rows = view(rowval, ((j - 1) * k + 1):(j * k))
-                _floyd_sample!(rng, rows, d, marked)
-                sort!(rows)
-                for p in ((j - 1) * k + 1):(j * k)
-                    nzval[p] = rand(rng, Bool) ? v : -v
+                _floyd_sample!(rng, col, d, marked)
+                sort!(col)
+                off = (j - 1) * k
+                for i in 1:k
+                    rows[off + i] = rand(rng, Bool) ? Int32(col[i]) : -Int32(col[i])
                 end
             end
         end
@@ -90,8 +108,24 @@ function _floyd_sample!(rng::AbstractRNG, out::AbstractVector{Int}, d::Int, mark
     return out
 end
 
-Base.size(S::SparseSignSketch) = size(S.S)
-Base.Matrix(S::SparseSignSketch) = Matrix(S.S)
+Base.size(S::SparseSignSketch) = (S.d, S.m)
+
+function Base.Matrix(S::SparseSignSketch{T}) where {T}
+    M = zeros(T, S.d, S.m)
+    for j in 1:S.m, p in _cols(S, j)
+        r, v = _entry(S, p)
+        M[r, j] = v
+    end
+    return M
+end
+
+function SparseArrays.sparse(S::SparseSignSketch{T}) where {T}
+    rowval, nzval = Vector{Int}(undef, _nnz(S)), Vector{T}(undef, _nnz(S))
+    for p in eachindex(S.rows)
+        rowval[p], nzval[p] = _entry(S, p)
+    end
+    return SparseMatrixCSC(S.d, S.m, collect(1:S.k:(_nnz(S) + 1)), rowval, nzval)
+end
 
 function Base.show(io::IO, S::SparseSignSketch{T}) where {T}
     d, m = size(S)
@@ -109,15 +143,15 @@ end
                                     α::Number, β::Number)
     _check_left(B, S, A)
     _scale!(B, β)
-    _saso_left!(B, S.S, A, α, _ntasks(_saso_work(S, A)))
+    _saso_left!(B, S, A, α, _ntasks(_saso_work(S, A)))
     return B
 end
 
 # Elementary operations of a product: one per nonzero of S per column of dense A (left) or per
 # row of dense A (right); for sparse A, k per nonzero of A either way.
-_saso_work(S::SparseSignSketch, A::AbstractVecOrMat) = nnz(S.S) * size(A, 2)
+_saso_work(S::SparseSignSketch, A::AbstractVecOrMat) = _nnz(S) * size(A, 2)
 _saso_work(S::SparseSignSketch, A::AbstractSparseMatrixCSC) = S.k * nnz(A)
-_saso_work_right(S::SparseSignSketch, A::AbstractMatrix) = nnz(S.S) * size(A, 1)
+_saso_work_right(S::SparseSignSketch, A::AbstractMatrix) = _nnz(S) * size(A, 1)
 _saso_work_right(S::SparseSignSketch, A::AbstractSparseMatrixCSC) = S.k * nnz(A)
 
 # Dense (or any indexable) A: O(kmn). Columns of A are taken in blocks of _SASO_BLOCK; each pass
@@ -127,7 +161,7 @@ _saso_work_right(S::SparseSignSketch, A::AbstractSparseMatrixCSC) = S.k * nnz(A)
 # for one pass per column; widths 16 and 32 were within 5 % of each other.
 const _SASO_BLOCK = 16
 
-function _saso_left!(B, S::SparseMatrixCSC, A::AbstractVecOrMat, α, ntasks::Int)
+function _saso_left!(B, S::SparseSignSketch, A::AbstractVecOrMat, α, ntasks::Int)
     n = size(A, 2)
     _foreach_chunk(1:cld(n, _SASO_BLOCK), ntasks) do blocks, _
         _saso_left_blocks!(B, S, A, α, blocks)
@@ -135,14 +169,14 @@ function _saso_left!(B, S::SparseMatrixCSC, A::AbstractVecOrMat, α, ntasks::Int
     return B
 end
 
-function _saso_left_blocks!(B, S::SparseMatrixCSC, A, α, blocks)
-    rv, nz = rowvals(S), nonzeros(S)
+function _saso_left_blocks!(B, S::SparseSignSketch, A, α, blocks)
     n = size(A, 2)
     @inbounds for blk in blocks
         c0 = (blk - 1) * _SASO_BLOCK + 1
         w = min(_SASO_BLOCK, n - c0 + 1)
-        for j in axes(A, 1), p in nzrange(S, j)
-            r, v = rv[p], nz[p] * α
+        for j in axes(A, 1), p in _cols(S, j)
+            r, v = _entry(S, p)
+            v *= α
             for i in 0:(w - 1)
                 B[r, c0 + i] += v * A[j, c0 + i]
             end
@@ -152,14 +186,14 @@ function _saso_left_blocks!(B, S::SparseMatrixCSC, A, α, blocks)
 end
 
 # Sparse A: only its nonzeros are touched. O(k nnz(A)).
-function _saso_left!(B, S::SparseMatrixCSC, A::AbstractSparseMatrixCSC, α, ntasks::Int)
-    rv, nz = rowvals(S), nonzeros(S)
+function _saso_left!(B, S::SparseSignSketch, A::AbstractSparseMatrixCSC, α, ntasks::Int)
     rvA, nzA = rowvals(A), nonzeros(A)
     _foreach_chunk(axes(A, 2), ntasks) do cols, _
         @inbounds for c in cols, q in nzrange(A, c)
             j, a = rvA[q], nzA[q] * α
-            for p in nzrange(S, j)
-                B[rv[p], c] += nz[p] * a
+            for p in _cols(S, j)
+                r, v = _entry(S, p)
+                B[r, c] += v * a
             end
         end
     end
@@ -226,10 +260,10 @@ _left_workspace(S::SparseSignSketch{T}, n::Integer, ntasks::Int) where {T} =
     _check_right(B, A, S)
     if !(A isa AbstractSparseMatrixCSC) && _saso_use_groups(S, size(A, 1))
         buf = Vector{eltype(B)}(undef, _saso_partial_length(S, size(A, 1)))   # mul! allocates here
-        return _saso_right_groups!(B, A, S.S, α, β, buf, _ntasks(_saso_work_right(S, A)), _SASO_GROUP)
+        return _saso_right_groups!(B, A, S, α, β, buf, _ntasks(_saso_work_right(S, A)), _SASO_GROUP)
     end
     _scale!(B, β)
-    _saso_right!(B, A, S.S, α, _ntasks(_saso_work_right(S, A)))
+    _saso_right!(B, A, S, α, _ntasks(_saso_work_right(S, A)))
     return B
 end
 
@@ -242,11 +276,11 @@ function _sketch_right!(B, A, Sa::AdjointSketch{T,<:SparseSignSketch{T}}, ws::Sp
         size(A, 1) <= ws.p && length(ws.partials) >= _saso_partial_length(S, size(A, 1)) ||
             throw(ArgumentError("workspace was made for at most $(ws.p) rows of A (or another " *
                                 "sketch); got $(size(A, 1)): use sketch_workspace(A, S')"))
-        return _saso_right_groups!(B, A, S.S, α, β, ws.partials, _ntasks(_saso_work_right(S, A)),
+        return _saso_right_groups!(B, A, S, α, β, ws.partials, _ntasks(_saso_work_right(S, A)),
                                    _SASO_GROUP)
     end
     _scale!(B, β)
-    _saso_right!(B, A, S.S, α, _ntasks(_saso_work_right(S, A)))
+    _saso_right!(B, A, S, α, _ntasks(_saso_work_right(S, A)))
     return B
 end
 
@@ -270,7 +304,7 @@ function _sketch_left!(B, S::SparseSignSketch{T}, A, ws::SparseSignWorkspace{T},
     nt = min(length(ws.at), _ntasks(_saso_work(S, A)))
     n = size(A, 2)
     _foreach_chunk(1:cld(n, _SASO_BLOCK), nt) do blocks, t
-        _saso_left_transposed!(B, S.S, A, α, blocks, ws.at[t], ws.bt[t])
+        _saso_left_transposed!(B, S, A, α, blocks, ws.at[t], ws.bt[t])
     end
     return B
 end
@@ -282,8 +316,7 @@ end
 # ascending), so the result does not depend on the thread count.
 const _SASO_ROWS = 4096
 
-function _saso_left_transposed!(B, S::SparseMatrixCSC, A, α, blocks, at::Matrix, bt::Matrix)
-    rv, nz = rowvals(S), nonzeros(S)
+function _saso_left_transposed!(B, S::SparseSignSketch, A, α, blocks, at::Matrix, bt::Matrix)
     m, n = size(A, 1), size(A, 2)
     d = size(B, 1)
     @inbounds for blk in blocks
@@ -295,8 +328,8 @@ function _saso_left_transposed!(B, S::SparseMatrixCSC, A, α, blocks, at::Matrix
             for jj in 1:h, i in 1:w
                 at[i, jj] = A[j0 + jj - 1, c0 + i]
             end
-            for jj in 1:h, p in nzrange(S, j0 + jj - 1)
-                r, v = rv[p], nz[p]
+            for jj in 1:h, p in _cols(S, j0 + jj - 1)
+                r, v = _entry(S, p)
                 if w == _SASO_BLOCK
                     @simd for i in 1:_SASO_BLOCK
                         bt[i, r] += v * at[i, jj]
@@ -318,9 +351,8 @@ end
 # Column groups of `J` columns (the public paths pass _SASO_GROUP; tests pass smaller groups).
 # Group g's p × d partial is buf[(g - 1)pd + 1 : gpd], column-major. B = α Σ_g P_g + β B, the
 # sum taken in group order for every entry.
-function _saso_right_groups!(B, A::AbstractMatrix, S::SparseMatrixCSC, α, β, buf::Vector, ntasks::Int,
+function _saso_right_groups!(B, A::AbstractMatrix, S::SparseSignSketch, α, β, buf::Vector, ntasks::Int,
                              J::Int)
-    rv, nz = rowvals(S), nonzeros(S)
     p, d = size(B)
     m = size(S, 2)
     G = cld(m, J)
@@ -329,8 +361,9 @@ function _saso_right_groups!(B, A::AbstractMatrix, S::SparseMatrixCSC, α, β, b
         @inbounds for g in gs
             off = (g - 1) * pd
             fill!(view(buf, (off + 1):(off + pd)), zero(eltype(buf)))
-            for j in ((g - 1) * J + 1):min(g * J, m), q in nzrange(S, j)
-                base, v = off + (rv[q] - 1) * p, conj(nz[q])
+            for j in ((g - 1) * J + 1):min(g * J, m), q in _cols(S, j)
+                r, v = _entry(S, q)          # real entries: conj(v) == v
+                base = off + (r - 1) * p
                 @simd for i in 1:p
                     buf[base + i] += A[i, j] * v
                 end
@@ -353,11 +386,11 @@ end
 # Dense A: each nonzero of S adds a scaled column of A to a column of B (contiguous axpy). Tasks
 # take row ranges of A and B, aligned to cache lines of B: neighbouring rows of one column of B
 # share a line, and every nonzero of S writes to every row.
-function _saso_right!(B, A::AbstractMatrix, S::SparseMatrixCSC, α, ntasks::Int)
-    rv, nz = rowvals(S), nonzeros(S)
+function _saso_right!(B, A::AbstractMatrix, S::SparseSignSketch, α, ntasks::Int)
     _foreach_chunk(axes(A, 1), ntasks; align = _line_items(eltype(B))) do rows, _
-        @inbounds for j in axes(S, 2), p in nzrange(S, j)
-            r, v = rv[p], conj(nz[p]) * α
+        @inbounds for j in 1:S.m, p in _cols(S, j)
+            r, v = _entry(S, p)
+            v = conj(v) * α
             for i in rows
                 B[i, r] += A[i, j] * v
             end
@@ -368,15 +401,15 @@ end
 
 # Sparse A: only the nonzeros of A's column j are added. Tasks take row ranges; each finds its
 # rows among column j's sorted row indices by binary search.
-function _saso_right!(B, A::AbstractSparseMatrixCSC, S::SparseMatrixCSC, α, ntasks::Int)
-    rv, nz = rowvals(S), nonzeros(S)
+function _saso_right!(B, A::AbstractSparseMatrixCSC, S::SparseSignSketch, α, ntasks::Int)
     rvA, nzA = rowvals(A), nonzeros(A)
     _foreach_chunk(axes(A, 1), ntasks; align = _line_items(eltype(B))) do rows, _
-        @inbounds for j in axes(S, 2)
+        @inbounds for j in 1:S.m
             rng = nzrange(A, j)
             q0 = _first_at_least(rvA, first(rows), first(rng), last(rng))
-            for p in nzrange(S, j)
-                r, v = rv[p], conj(nz[p]) * α
+            for p in _cols(S, j)
+                r, v = _entry(S, p)
+                v = conj(v) * α
                 q = q0
                 while q <= last(rng) && rvA[q] <= last(rows)
                     B[rvA[q], r] += nzA[q] * v

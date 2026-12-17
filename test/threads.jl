@@ -66,13 +66,13 @@ const TASK_COUNTS = (1, 2, 3, 8)
         @test all(==(Ms[1]), Ms)
         @test Ms[1] == Matrix(GaussianSketch(T, d, m; seed))       # the constructor's choice
         rv = map(TASK_COUNTS) do nt
-            r, z = Vector{Int}(undef, k * m), Vector{T}(undef, k * m)
-            _saso_fill!(r, z, d, m, k, seed, nt)
-            (r, z)
+            r = Vector{Int32}(undef, k * m)
+            _saso_fill!(r, d, m, k, seed, nt)
+            r
         end
         @test all(==(rv[1]), rv)
         S = SparseSignSketch(T, d, m; k, seed)
-        @test (rowvals(S.S), nonzeros(S.S)) == rv[1]
+        @test S.rows == rv[1]
         # Blocks are distinct streams: the first two blocks differ.
         @test Ms[1][:, 1:10] != Ms[1][:, _GEN_BLOCK .+ (1:10)]
         @test length(unique(_block_seeds(seed, 100))) == 100
@@ -87,12 +87,12 @@ const TASK_COUNTS = (1, 2, 3, 8)
         Cs = sprandn(rng, T, p, m, 0.05)
         α = T(2)
         for (A_, out) in ((A, (d, n)), (As, (d, n)), (view(A, :, 1), (d,)))
-            Bs = map(nt -> _saso_left!(zeros(T, out), S.S, A_, α, nt), TASK_COUNTS)
+            Bs = map(nt -> _saso_left!(zeros(T, out), S, A_, α, nt), TASK_COUNTS)
             @test all(==(Bs[1]), Bs)
             @test Bs[1] ≈ α * Matrix(S) * A_       # and it is the product
         end
         for C_ in (C, Cs)
-            Ds = map(nt -> _saso_right!(zeros(T, p, d), C_, S.S, α, nt), TASK_COUNTS)
+            Ds = map(nt -> _saso_right!(zeros(T, p, d), C_, S, α, nt), TASK_COUNTS)
             @test all(==(Ds[1]), Ds)
             @test Ds[1] ≈ α * C_ * Matrix(S)'
         end
@@ -184,10 +184,10 @@ const TASK_COUNTS = (1, 2, 3, 8)
         α, β = T(2), T(-1) / 2
         C0 = randn(rng, T, p, d)
         buf = Vector{T}(undef, cld(m, J) * p * d)
-        Ds = map(nt -> _saso_right_groups!(copy(C0), C, S.S, α, β, buf, nt, J), TASK_COUNTS)
+        Ds = map(nt -> _saso_right_groups!(copy(C0), C, S, α, β, buf, nt, J), TASK_COUNTS)
         @test all(==(Ds[1]), Ds)
         @test Ds[1] ≈ α * C * Matrix(S)' + β * C0
-        @test !any(isnan, _saso_right_groups!(fill(T(NaN), p, d), C, S.S, α, false, buf, 3, J))
+        @test !any(isnan, _saso_right_groups!(fill(T(NaN), p, d), C, S, α, false, buf, 3, J))
     end
 
     @testset "SparseSignSketch right: method choice and workspace" begin
