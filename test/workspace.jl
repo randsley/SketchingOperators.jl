@@ -2,26 +2,28 @@
 
 using LinearAlgebra, Random, SparseArrays
 
-using SketchingOperators: NoWorkspace, HadamardWorkspace
+using SketchingOperators: NoWorkspace, HadamardWorkspace, SparseSignWorkspace
 
 @testset "Workspaces" begin
-    @testset "$Sk: no scratch needed, sketch! is mul!" for Sk in (GaussianSketch, SparseSignSketch)
+    @testset "$Sk: sketch! agrees with mul!" for Sk in (GaussianSketch, SparseSignSketch)
         S = Sk(8, 200; seed = 1)
         A = randn(Xoshiro(1), 200, 5)
         At = randn(Xoshiro(2), 5, 200)
         x = randn(Xoshiro(3), 200)
         As = sprandn(Xoshiro(4), 200, 5, 0.1)
-        @test sketch_workspace(S, A) === NoWorkspace()
+        # Gaussian needs no scratch (sketch! is mul!, bitwise). SparseSign left sketching uses a
+        # faster kernel with per-task buffers, equal to mul! up to rounding (sums of k m terms).
         @test sketch_workspace(At, S') === NoWorkspace()
         ws = sketch_workspace(S, A)
+        eqv = Sk === GaussianSketch ? (==) : (x, y) -> isapprox(x, y; rtol = 8 * 200 * eps())
+        @test Sk === GaussianSketch ? ws === NoWorkspace() : ws isa SparseSignWorkspace{Float64}
 
-        # Same operations as mul!, so bitwise equal.
-        @test sketch!(zeros(8, 5), S, A, ws) == mul!(zeros(8, 5), S, A)
-        @test sketch!(zeros(8), S, x, ws) == S * x
+        @test eqv(sketch!(zeros(8, 5), S, A, ws), mul!(zeros(8, 5), S, A))
+        @test eqv(sketch!(zeros(8), S, x, ws), S * x)
         @test sketch!(zeros(8, 5), S, As, ws) == S * As
         @test sketch!(zeros(5, 8), At, S', ws) == At * S'
         B0 = randn(Xoshiro(5), 8, 5)
-        @test sketch!(copy(B0), S, A, ws, 2.0, 0.5) == mul!(copy(B0), S, A, 2.0, 0.5)
+        @test eqv(sketch!(copy(B0), S, A, ws, 2.0, 0.5), mul!(copy(B0), S, A, 2.0, 0.5))
         C0 = randn(Xoshiro(6), 5, 8)
         @test sketch!(copy(C0), At, S', ws, 2.0, 0.5) == mul!(copy(C0), At, S', 2.0, 0.5)
 
@@ -61,7 +63,7 @@ using SketchingOperators: NoWorkspace, HadamardWorkspace
         @test length(sketch_workspace(S, randn(200, 5); ntasks = 3).xs) == 3
         @test length(sketch_workspace(randn(3, 200), S'; ntasks = 1).xs) == 1
         @test_throws ArgumentError sketch_workspace(S, randn(200, 5); ntasks = 0)
-        @test sketch_workspace(SparseSignSketch(8, 200; seed = 1), randn(200, 5); ntasks = 3) === NoWorkspace()
+        @test length(sketch_workspace(SparseSignSketch(8, 200; seed = 1), randn(200, 5); ntasks = 3).at) == 3
         @test sketch_workspace(HadamardSketch(ComplexF64, 8, 200; seed = 1), randn(ComplexF64, 200, 2)) isa
               HadamardWorkspace{ComplexF64}
         # NoWorkspace is a mistake for a sketch that needs scratch, not a request to allocate.

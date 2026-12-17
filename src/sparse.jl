@@ -198,16 +198,27 @@ _saso_partial_length(S::SparseSignSketch, p::Integer) = _saso_ngroups(size(S, 2)
 Scratch memory for right sketching `A * S'` with a [`SparseSignSketch`](@ref) when `A` has few
 rows: one partial product per group of columns of `S`, so that tasks can work on separate groups.
 Get one from [`sketch_workspace`](@ref)`(A, S')`; it serves later products with at most as many
-rows of `A`. Left sketching and right sketching of `A` with many rows need no scratch.
+rows of `A`. Right sketching of `A` with many rows needs no scratch.
+
+For left sketching `S * A`, [`sketch_workspace`](@ref)`(S, A)` gives a workspace with a small
+buffer per task (`16 × 4096 + 16 × d` elements), which [`sketch!`](@ref) uses for a faster kernel
+than `mul!`'s. The two differ by rounding.
 """
 struct SparseSignWorkspace{T}
     partials::Vector{T}
-    p::Int   # rows of A the workspace was made for
+    p::Int                    # rows of A the partials were made for (0: none)
+    at::Vector{Matrix{T}}     # per task: a block of A, transposed (_SASO_BLOCK × _SASO_ROWS)
+    bt::Vector{Matrix{T}}     # per task: the block of B being summed, transposed (_SASO_BLOCK × d)
 end
 
 _right_workspace(S::SparseSignSketch{T}, p::Integer, ntasks::Int) where {T} =
-    _saso_use_groups(S, p) ? SparseSignWorkspace{T}(Vector{T}(undef, _saso_partial_length(S, p)), Int(p)) :
-                             NoWorkspace()
+    _saso_use_groups(S, p) ?
+        SparseSignWorkspace{T}(Vector{T}(undef, _saso_partial_length(S, p)), Int(p), Matrix{T}[], Matrix{T}[]) :
+        NoWorkspace()
+
+_left_workspace(S::SparseSignSketch{T}, n::Integer, ntasks::Int) where {T} =
+    SparseSignWorkspace{T}(T[], 0, [Matrix{T}(undef, _SASO_BLOCK, _SASO_ROWS) for _ in 1:ntasks],
+                           [Matrix{T}(undef, _SASO_BLOCK, size(S, 1)) for _ in 1:ntasks])
 
 @inline function LinearAlgebra.mul!(B::AbstractMatrix, A::AbstractMatrix,
                                     Sa::AdjointSketch{<:Any,<:SparseSignSketch}, α::Number, β::Number)
@@ -249,7 +260,60 @@ function _sketch_right!(B, A, Sa::AdjointSketch{<:Any,<:SparseSignSketch}, ws::N
     end
     return mul!(B, A, Sa, α, β)
 end
-_sketch_left!(B, S::SparseSignSketch, A, ws::SparseSignWorkspace, α, β) = mul!(B, S, A, α, β)
+# sketch! for left sketching: the transposed kernel when the workspace has per-task buffers for
+# this d (a left workspace), else mul!.
+function _sketch_left!(B, S::SparseSignSketch{T}, A, ws::SparseSignWorkspace{T}, α, β) where {T}
+    (A isa AbstractSparseMatrixCSC || isempty(ws.at) || size(ws.bt[1], 2) != size(S, 1)) &&
+        return mul!(B, S, A, α, β)
+    _check_left(B, S, A)
+    _scale!(B, β)
+    nt = min(length(ws.at), _ntasks(_saso_work(S, A)))
+    n = size(A, 2)
+    _foreach_chunk(1:cld(n, _SASO_BLOCK), nt) do blocks, t
+        _saso_left_transposed!(B, S.S, A, α, blocks, ws.at[t], ws.bt[t])
+    end
+    return B
+end
+
+# Transposed left kernel. For each block of _SASO_BLOCK columns of A: Bᵀ for the block is summed
+# in bt (_SASO_BLOCK × d), from rows of A copied, _SASO_ROWS at a time, into at (transposed), so
+# that the innermost loop runs over the block's columns with unit stride in both. Then
+# B[:, block] += α btᵀ. Each entry of B is summed by one task in a fixed order (rows of A
+# ascending), so the result does not depend on the thread count.
+const _SASO_ROWS = 4096
+
+function _saso_left_transposed!(B, S::SparseMatrixCSC, A, α, blocks, at::Matrix, bt::Matrix)
+    rv, nz = rowvals(S), nonzeros(S)
+    m, n = size(A, 1), size(A, 2)
+    d = size(B, 1)
+    @inbounds for blk in blocks
+        c0 = (blk - 1) * _SASO_BLOCK
+        w = min(_SASO_BLOCK, n - c0)
+        fill!(bt, zero(eltype(bt)))
+        for j0 in 1:_SASO_ROWS:m
+            h = min(_SASO_ROWS, m - j0 + 1)
+            for jj in 1:h, i in 1:w
+                at[i, jj] = A[j0 + jj - 1, c0 + i]
+            end
+            for jj in 1:h, p in nzrange(S, j0 + jj - 1)
+                r, v = rv[p], nz[p]
+                if w == _SASO_BLOCK
+                    @simd for i in 1:_SASO_BLOCK
+                        bt[i, r] += v * at[i, jj]
+                    end
+                else
+                    @simd for i in 1:w
+                        bt[i, r] += v * at[i, jj]
+                    end
+                end
+            end
+        end
+        for i in 1:w, r in 1:d
+            B[r, c0 + i] += α * bt[i, r]
+        end
+    end
+    return B
+end
 
 # Column groups of `J` columns (the public paths pass _SASO_GROUP; tests pass smaller groups).
 # Group g's p × d partial is buf[(g - 1)pd + 1 : gpd], column-major. B = α Σ_g P_g + β B, the

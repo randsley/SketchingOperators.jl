@@ -50,6 +50,9 @@ all work.
 for [`SparseSignSketch`](@ref) except in one case: right sketching `A * S'` with `m > 2¹⁶` and an
 `A` with few rows sums partial products of groups of columns of `S`, so that threads can share
 the work, and `mul!` allocates them (at most 16 MB; see [`SparseSignWorkspace`](@ref SketchingOperators.SparseSignWorkspace)).
+For left sketching, `sketch!` with a [`SparseSignSketch`](@ref) workspace runs a faster kernel
+than `mul!` (a small buffer per task; at `m = 10⁶`, `n = 100`, `d = 200` on an Apple M1,
+0.205 s against 0.355 s on one thread, 0.069 s against 0.118 s on four).
 [`HadamardSketch`](@ref) needs scratch, `m̃` elements per task plus `m` for left sketching or up
 to `16 m` for right sketching: its `mul!` allocates it on every call, so code that sketches
 repeatedly should make one workspace and call `sketch!`:

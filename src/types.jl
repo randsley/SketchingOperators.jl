@@ -177,7 +177,7 @@ end
     NoWorkspace()
 
 The workspace of a product that needs no scratch memory (`GaussianSketch`; `SparseSignSketch`
-except right sketching of an `A` with few rows): [`sketch_workspace`](@ref) returns it, and
+right sketching of an `A` with many rows): [`sketch_workspace`](@ref) returns it, and
 [`sketch!`](@ref) with it is `mul!`. Not exported; get it from `sketch_workspace`.
 """
 struct NoWorkspace end

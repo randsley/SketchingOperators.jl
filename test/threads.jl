@@ -205,10 +205,31 @@ const TASK_COUNTS = (1, 2, 3, 8)
         @test sketch!(zeros(3, 8), Cwide, S', ws) == Cwide * S'               # fewer rows: fine
         @test_throws ArgumentError sketch!(zeros(6, 8), randn(6, m), S', ws)  # more rows: refused
         @test_throws ArgumentError sketch!(zeros(5, 8), C, S', NoWorkspace()) # would need partials
-        @test sketch_workspace(S, randn(m, 2)) === NoWorkspace()              # left: no scratch
+        @test sketch_workspace(S, randn(m, 2)) isa SparseSignWorkspace        # left: per-task buffers
         @test sketch!(zeros(8, 2), S, ones(m, 2), ws) == S * ones(m, 2)       # left ignores it
         D2 = similar(D); g() = @allocated sketch!(D2, C, S', ws)
         for _ in 1:3; g(); end
         @test g() <= (Threads.nthreads() == 1 ? 0 : 1024 * Threads.nthreads())
+    end
+
+    @testset "SparseSignSketch left, transposed kernel (sketch!): $T" for T in (Float64, ComplexF64)
+        # m spans three row chunks of 4096 with a ragged last one; n leaves a ragged last block.
+        rng = Xoshiro(9)
+        d, m, n = 11, 2 * 4096 + 77, 37
+        S = SparseSignSketch(T, d, m; seed = 4)
+        A, x = randn(rng, T, m, n), randn(rng, T, m)
+        α, β = T(2), T(-1) / 2
+        B0 = randn(rng, T, d, n)
+        # Tolerance: each entry sums about k m / d terms of size ‖A‖∞/√k, so ≈ √(k m / d) of
+        # rounding; 8 m eps(T) is a generous bound.
+        tol = 8 * m * eps(real(T))
+        Bs = map(nt -> sketch!(copy(B0), S, A, sketch_workspace(S, A; ntasks = nt), α, β), TASK_COUNTS)
+        @test all(==(Bs[1]), Bs)
+        @test isapprox(Bs[1], α * Matrix(S) * A + β * B0; rtol = tol)
+        @test isapprox(sketch!(zeros(T, d), S, x, sketch_workspace(S, x)), Matrix(S) * x; rtol = tol)
+        @test !any(isnan, sketch!(fill(T(NaN), d, n), S, A, sketch_workspace(S, A), α, false))
+        # A workspace made for another d falls back to mul!.
+        S2 = SparseSignSketch(T, d + 1, m; seed = 4)
+        @test sketch!(zeros(T, d + 1, n), S2, A, sketch_workspace(S, A)) == S2 * A
     end
 end
