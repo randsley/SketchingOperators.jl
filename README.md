@@ -19,4 +19,4 @@ From v0.2 (not yet released):
 
 This package plays the role that RandBLAS plays for RandLAPACK [(Murray et al., 2023)](https://arxiv.org/abs/2302.11474) and is the sketching layer for [SketchedFactorizations.jl](https://github.com/randsley/SketchedFactorizations.jl).
 
-Status: early development, not yet registered.
+Status: early development. Registered in the General registry (v0.1.0): `] add SketchingOperators`.
