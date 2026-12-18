@@ -12,7 +12,7 @@ authors:
 repository-code: "https://github.com/randsley/SketchingOperators.jl"
 url: "https://randsley.github.io/SketchingOperators.jl/stable/"
 license: MIT
-version: 0.1.0
+version: 0.2.0
 keywords:
   - randomized numerical linear algebra
   - sketching

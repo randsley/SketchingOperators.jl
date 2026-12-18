@@ -9,14 +9,15 @@ Operators:
 
 - Dense Gaussian (`GaussianSketch`)
 - Sparse sign, SASO (`SparseSignSketch`)
-- Subsampled randomised Hadamard transform, SRHT (`HadamardSketch`; from v0.2, not yet released)
+- Subsampled randomised Hadamard transform, SRHT (`HadamardSketch`, from v0.2)
 - Possibly later, if there is a need: subsampled randomised Fourier transform (SRFT), as an optional FFTW extension
 
-From v0.2 (not yet released):
+Features:
 
 - Multithreaded construction and products (start Julia with `-t N`); results are bitwise identical for any thread count.
 - Preallocated workspaces: `ws = sketch_workspace(S, A)`, then `sketch!(B, S, A, ws)` sketches without allocating arrays.
+- Mixed precision: a `Float32` sketch on `Float64` or complex data.
 
 This package plays the role that RandBLAS plays for RandLAPACK [(Murray et al., 2023)](https://arxiv.org/abs/2302.11474) and is the sketching layer for [SketchedFactorizations.jl](https://github.com/randsley/SketchedFactorizations.jl).
 
-Status: early development. Registered in the General registry (v0.1.0): `] add SketchingOperators`.
+Status: early development. Registered in the General registry: `] add SketchingOperators`.
