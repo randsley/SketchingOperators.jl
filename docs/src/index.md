@@ -64,6 +64,23 @@ for A in blocks
 end
 ```
 
+## Against dense GEMM
+
+Each sketch applied with `sketch!`, against the same sketch materialised with `Matrix(S)` and
+applied by BLAS (`benchmark/compare_gemm.jl`). Left sketching, `n = 100`, `d = 200`, `Float64`,
+Apple M1, Julia 1.13, Julia and BLAS threads equal. The GEMM times leave out building
+`Matrix(S)` (`d m` entries: 1.6 GB at `m = 10⁶`).
+
+| `m = 10⁶` | 1 thread | GEMM | speed-up | 4 threads | GEMM | speed-up |
+|:--|--:|--:|--:|--:|--:|--:|
+| Gaussian | 0.88 s | 0.885 s | 1.0× | 0.319 s | 0.324 s | 1.0× |
+| Sparse sign | 0.206 s | 0.886 s | 4.3× | 0.0673 s | 0.321 s | 4.8× |
+| Hadamard | 0.31 s | 0.885 s | 2.9× | 0.121 s | 0.318 s | 2.6× |
+
+At `m = 10⁵` the speed-ups are 4.3× (1 thread) and 4.7× (4 threads) for sparse sign, 2.7× and
+3.6× for Hadamard. The Gaussian sketch is dense GEMM, so its ratio is 1; it differs in needing no `Matrix(S)`
+to be built separately.
+
 ## Mixed precision
 
 A sketch may have a narrower element type than the data: a `Float32` sketch applied to `Float64`
