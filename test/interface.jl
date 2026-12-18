@@ -101,10 +101,12 @@ close_to(X, Y, S, A) = norm(X - Y) <= 2 * size(S, 2) * eps(real(eltype(X))) * no
         @test_throws ArgumentError Sk(5, 10; seed = big(2)^64)
         @test_throws UndefKeywordError Sk(5, 10)
 
-        S = Sk(Float32, 5, 10; seed = 1)
-        @test_throws ArgumentError S * ones(Float64, 10, 2)
-        @test_throws ArgumentError ones(Float64, 3, 10) * S'
-        @test_throws ArgumentError mul!(zeros(Float64, 5, 2), S, ones(Float32, 10, 2))
+        # A sketch wider than the data, or output and input of different types (narrower
+        # sketches are allowed: see mixed.jl).
+        S = Sk(Float64, 5, 10; seed = 1)
+        @test_throws ArgumentError S * ones(Float32, 10, 2)
+        @test_throws ArgumentError ones(Float32, 3, 10) * S'
+        @test_throws ArgumentError mul!(zeros(Float64, 5, 2), Sk(Float32, 5, 10; seed = 1), ones(Float32, 10, 2))
         S = Sk(5, 10; seed = 1)
         @test_throws DimensionMismatch S * ones(9, 2)
         @test_throws DimensionMismatch ones(3, 9) * S'

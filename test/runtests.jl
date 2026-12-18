@@ -15,4 +15,5 @@ using JET
     include("trig.jl")
     include("workspace.jl")
     include("threads.jl")
+    include("mixed.jl")
 end

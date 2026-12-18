@@ -130,7 +130,7 @@ const TASK_COUNTS = (1, 2, 3, 8)
         # Float64 vector is 4 MB, so 3 or more tasks exceed the 8 MB budget.
         m, d, n, p = 2^18 + 5, 7, 3, 5
         S = HadamardSketch(d, m; seed = 2)
-        @test !SketchingOperators._cols_in_parallel(S, 3)
+        @test !SketchingOperators._cols_in_parallel(S, Float64, 3)
         A, C = randn(Xoshiro(1), m, n), randn(Xoshiro(2), p, m)
         ws, wr = sketch_workspace(S, A; ntasks = 8), sketch_workspace(C, S'; ntasks = 8)
         Bs = map(nt -> _hadamard_left!(zeros(d, n), S, A, ws, 1.0, 0.0, nt), TASK_COUNTS)
@@ -194,9 +194,9 @@ const TASK_COUNTS = (1, 2, 3, 8)
         m = 2^16 + 100                       # two groups of 2¹⁶ columns
         S = SparseSignSketch(8, m; seed = 1)
         C, Cwide = randn(Xoshiro(1), 5, m), randn(Xoshiro(2), 3, m)
-        @test _saso_use_groups(S, 5)
-        @test !_saso_use_groups(SparseSignSketch(8, 2^16; seed = 1), 5)      # one group only
-        @test !_saso_use_groups(S, 10^6)                                      # partials too big
+        @test _saso_use_groups(S, Float64, 5)
+        @test !_saso_use_groups(SparseSignSketch(8, 2^16; seed = 1), Float64, 5)      # one group only
+        @test !_saso_use_groups(S, Float64, 10^6)                                      # partials too big
         ws = sketch_workspace(C, S')
         @test ws isa SparseSignWorkspace{Float64} && ws.p == 5
         D = C * S'

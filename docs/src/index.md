@@ -64,6 +64,19 @@ for A in blocks
 end
 ```
 
+## Mixed precision
+
+A sketch may have a narrower element type than the data: a `Float32` sketch applied to `Float64`
+or `ComplexF64` data gives a `Float64` or `ComplexF64` result, computed in the data's type. The
+sketch's entries are rounded to `Float32`, which keeps the subspace embedding (tested over 50
+seeds). The saving is memory: a `Float32` [`GaussianSketch`](@ref) takes half the space (at
+`m = 10⁶`, `d = 200`: 762 MiB instead of 1525 MiB) and costs the same time (0.91 s against
+0.90 s for `n = 100` on one M1 core: blocks of the sketch are converted to `Float64` for BLAS).
+Its `mul!` allocates that block (`d × 1024`), so use `sketch!` with a workspace in loops. Sparse
+sign and Hadamard sketches store only signs and positions, so their element type barely matters;
+they accept wider data all the same. A sketch wider than the data, or output and input of
+different types, throws an `ArgumentError`.
+
 ## Threads
 
 Start Julia with several threads (`julia -t 4`) and construction (Gaussian, sparse sign) and

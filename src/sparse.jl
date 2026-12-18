@@ -220,9 +220,9 @@ const _SASO_PARTIAL_BUDGET = 16 << 20   # bytes of partials
 _saso_ngroups(m::Integer) = cld(m, _SASO_GROUP)
 
 # Whether right sketching of a p-row dense A uses column groups.
-function _saso_use_groups(S::SparseSignSketch{T}, p::Integer) where {T}
+function _saso_use_groups(S::SparseSignSketch, ::Type{W}, p::Integer) where {W}
     G = _saso_ngroups(size(S, 2))
-    return G >= 2 && G * p * size(S, 1) * sizeof(T) <= _SASO_PARTIAL_BUDGET
+    return G >= 2 && G * p * size(S, 1) * sizeof(W) <= _SASO_PARTIAL_BUDGET
 end
 _saso_partial_length(S::SparseSignSketch, p::Integer) = _saso_ngroups(size(S, 2)) * p * size(S, 1)
 
@@ -245,20 +245,20 @@ struct SparseSignWorkspace{T}
     bt::Vector{Matrix{T}}     # per task: the block of B being summed, transposed (_SASO_BLOCK × d)
 end
 
-_right_workspace(S::SparseSignSketch{T}, p::Integer, ntasks::Int) where {T} =
-    _saso_use_groups(S, p) ?
-        SparseSignWorkspace{T}(Vector{T}(undef, _saso_partial_length(S, p)), Int(p), Matrix{T}[], Matrix{T}[]) :
+_right_workspace(S::SparseSignSketch, ::Type{W}, p::Integer, ntasks::Int) where {W} =
+    _saso_use_groups(S, W, p) ?
+        SparseSignWorkspace{W}(Vector{W}(undef, _saso_partial_length(S, p)), Int(p), Matrix{W}[], Matrix{W}[]) :
         NoWorkspace()
 
-_left_workspace(S::SparseSignSketch{T}, n::Integer, ntasks::Int) where {T} =
-    SparseSignWorkspace{T}(T[], 0, [Matrix{T}(undef, _SASO_BLOCK, _SASO_ROWS) for _ in 1:ntasks],
-                           [Matrix{T}(undef, _SASO_BLOCK, size(S, 1)) for _ in 1:ntasks])
+_left_workspace(S::SparseSignSketch, ::Type{W}, n::Integer, ntasks::Int) where {W} =
+    SparseSignWorkspace{W}(W[], 0, [Matrix{W}(undef, _SASO_BLOCK, _SASO_ROWS) for _ in 1:ntasks],
+                           [Matrix{W}(undef, _SASO_BLOCK, size(S, 1)) for _ in 1:ntasks])
 
 @inline function LinearAlgebra.mul!(B::AbstractMatrix, A::AbstractMatrix,
                                     Sa::AdjointSketch{<:Any,<:SparseSignSketch}, α::Number, β::Number)
     S = Sa.parent
     _check_right(B, A, S)
-    if !(A isa AbstractSparseMatrixCSC) && _saso_use_groups(S, size(A, 1))
+    if !(A isa AbstractSparseMatrixCSC) && _saso_use_groups(S, eltype(A), size(A, 1))
         buf = Vector{eltype(B)}(undef, _saso_partial_length(S, size(A, 1)))   # mul! allocates here
         return _saso_right_groups!(B, A, S, α, β, buf, _ntasks(_saso_work_right(S, A)), _SASO_GROUP)
     end
@@ -268,12 +268,12 @@ _left_workspace(S::SparseSignSketch{T}, n::Integer, ntasks::Int) where {T} =
 end
 
 # sketch! with a SparseSignWorkspace: the partials come from the workspace.
-function _sketch_right!(B, A, Sa::AdjointSketch{T,<:SparseSignSketch{T}}, ws::SparseSignWorkspace{T},
+function _sketch_right!(B, A, Sa::AdjointSketch{<:Any,<:SparseSignSketch}, ws::SparseSignWorkspace{T},
                         α, β) where {T}
     S = Sa.parent
     _check_right(B, A, S)
-    if !(A isa AbstractSparseMatrixCSC) && _saso_use_groups(S, size(A, 1))
-        size(A, 1) <= ws.p && length(ws.partials) >= _saso_partial_length(S, size(A, 1)) ||
+    if !(A isa AbstractSparseMatrixCSC) && _saso_use_groups(S, eltype(A), size(A, 1))
+        eltype(A) === T && size(A, 1) <= ws.p && length(ws.partials) >= _saso_partial_length(S, size(A, 1)) ||
             throw(ArgumentError("workspace was made for at most $(ws.p) rows of A (or another " *
                                 "sketch); got $(size(A, 1)): use sketch_workspace(A, S')"))
         return _saso_right_groups!(B, A, S, α, β, ws.partials, _ntasks(_saso_work_right(S, A)),
@@ -288,7 +288,7 @@ end
 # sketch! promises no arrays.
 function _sketch_right!(B, A, Sa::AdjointSketch{<:Any,<:SparseSignSketch}, ws::NoWorkspace, α, β)
     S = Sa.parent
-    if !(A isa AbstractSparseMatrixCSC) && _saso_use_groups(S, size(A, 1))
+    if !(A isa AbstractSparseMatrixCSC) && _saso_use_groups(S, eltype(A), size(A, 1))
         throw(ArgumentError("right sketching with $S and $(size(A, 1)) rows needs a workspace " *
                             "from sketch_workspace(A, S')"))
     end
@@ -296,8 +296,9 @@ function _sketch_right!(B, A, Sa::AdjointSketch{<:Any,<:SparseSignSketch}, ws::N
 end
 # sketch! for left sketching: the transposed kernel when the workspace has per-task buffers for
 # this d (a left workspace), else mul!.
-function _sketch_left!(B, S::SparseSignSketch{T}, A, ws::SparseSignWorkspace{T}, α, β) where {T}
-    (A isa AbstractSparseMatrixCSC || isempty(ws.at) || size(ws.bt[1], 2) != size(S, 1)) &&
+function _sketch_left!(B, S::SparseSignSketch, A, ws::SparseSignWorkspace{T}, α, β) where {T}
+    (A isa AbstractSparseMatrixCSC || isempty(ws.at) || size(ws.bt[1], 2) != size(S, 1) ||
+     eltype(A) !== T) &&
         return mul!(B, S, A, α, β)
     _check_left(B, S, A)
     _scale!(B, β)

@@ -21,7 +21,10 @@ usually with `d ≪ m`. It is deliberately not an `AbstractMatrix`: some operato
   few rows and `m > 2¹⁶` (partial sums, see [`SparseSignWorkspace`](@ref)); for `HadamardSketch`
   it allocates its scratch on every call. Use `sketch!` in loops.
 
-`S`, `A` and `B` must share the element type `T`; otherwise an `ArgumentError` is thrown.
+`A` and `B` must share an element type `W`, and the sketch's `T` must be no wider:
+`promote_type(T, W) == W`. So a `Float32` sketch can sketch `Float64` or `ComplexF64` data
+(mixed precision: half the memory for a `GaussianSketch`; the sketch's entries are rounded to
+`Float32`, which still gives a subspace embedding). Otherwise an `ArgumentError` is thrown.
 
 # Construction
 
@@ -95,11 +98,13 @@ function _check_size(d::Integer, m::Integer)
     return nothing
 end
 
+# The data's element type W governs: input and output share it, and the sketch's T must promote
+# to it (T no wider than W).
 function _check_eltypes(B, S, A)
-    T = eltype(S)
-    (eltype(A) === T && eltype(B) === T) || throw(ArgumentError(
-        "sketch, input and output must share an element type; got sketch $T, " *
-        "input $(eltype(A)), output $(eltype(B))"))
+    T, W = eltype(S), eltype(A)
+    (eltype(B) === W && promote_type(T, W) === W) || throw(ArgumentError(
+        "input and output must share an element type that the sketch's promotes to; got " *
+        "sketch $T, input $W, output $(eltype(B))"))
     return nothing
 end
 
@@ -150,17 +155,17 @@ end
 
 function Base.:*(S::AbstractSketch, A::AbstractVector)
     _check_eltypes(A, S, A)
-    return mul!(_output(A, eltype(S), (size(S, 1),)), S, A)
+    return mul!(_output(A, eltype(A), (size(S, 1),)), S, A)
 end
 
 function Base.:*(S::AbstractSketch, A::AbstractMatrix)
     _check_eltypes(A, S, A)
-    return mul!(_output(A, eltype(S), (size(S, 1), size(A, 2))), S, A)
+    return mul!(_output(A, eltype(A), (size(S, 1), size(A, 2))), S, A)
 end
 
 function Base.:*(A::AbstractMatrix, Sa::AdjointSketch)
     _check_eltypes(A, Sa.parent, A)
-    return mul!(_output(A, eltype(Sa), (size(A, 1), size(Sa, 2))), A, Sa)
+    return mul!(_output(A, eltype(A), (size(A, 1), size(Sa, 2))), A, Sa)
 end
 
 @inline LinearAlgebra.mul!(B::AbstractVecOrMat, S::AbstractSketch, A::AbstractVecOrMat) =
@@ -194,7 +199,7 @@ left workspace holds one padded column and a right one up to 16, see [`HadamardW
 One exception: for right sketching with a `SparseSignSketch` and an `A` with few rows, the
 workspace holds partial sums for at most as many rows as the `A` it was made for (see
 [`SparseSignWorkspace`](@ref)).
-Its element type is `eltype(S)`.
+Its element type is that of `A` (the data), which may be wider than `eltype(S)`.
 
 `ntasks` caps the number of tasks that [`sketch!`](@ref) uses with this workspace (a sketch that
 needs scratch memory keeps one buffer per task); `ntasks = 1` makes it single-threaded. Results do
@@ -214,19 +219,20 @@ true
 ```
 """
 sketch_workspace(S::AbstractSketch, A::AbstractVecOrMat; ntasks::Integer = Threads.nthreads()) =
-    _left_workspace(S, size(A, 2), _check_ntasks(ntasks))
+    _left_workspace(S, eltype(A), size(A, 2), _check_ntasks(ntasks))
 sketch_workspace(A::AbstractMatrix, Sa::AdjointSketch; ntasks::Integer = Threads.nthreads()) =
-    _right_workspace(Sa.parent, size(A, 1), _check_ntasks(ntasks))
+    _right_workspace(Sa.parent, eltype(A), size(A, 1), _check_ntasks(ntasks))
 
 function _check_ntasks(ntasks::Integer)
     ntasks >= 1 || throw(ArgumentError("ntasks must be at least 1; got $ntasks"))
     return Int(ntasks)
 end
 
-# Workspace for a sketch, for left sketching of n columns or right sketching of p rows, with
-# scratch for up to `ntasks` tasks. Sketches that need scratch memory override these.
-_left_workspace(::AbstractSketch, n::Integer, ntasks::Int) = NoWorkspace()
-_right_workspace(::AbstractSketch, p::Integer, ntasks::Int) = NoWorkspace()
+# Workspace for a sketch, for left sketching of n columns or right sketching of p rows of data of
+# element type W, with scratch for up to `ntasks` tasks. Sketches that need scratch memory
+# override these.
+_left_workspace(::AbstractSketch, ::Type, n::Integer, ntasks::Int) = NoWorkspace()
+_right_workspace(::AbstractSketch, ::Type, p::Integer, ntasks::Int) = NoWorkspace()
 
 """
     sketch!(B, S, A, ws, α = true, β = false) -> B

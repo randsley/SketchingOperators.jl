@@ -290,12 +290,12 @@ struct HadamardWorkspace{T}
     X::Matrix{T}            # m × nb: a block of rows of A, signs applied (right sketching)
 end
 
-_hadamard_xs(S::HadamardSketch{T}, ntasks::Int) where {T} = [Vector{T}(undef, S.mpad) for _ in 1:ntasks]
+_hadamard_xs(S::HadamardSketch, ::Type{W}, ntasks::Int) where {W} = [Vector{W}(undef, S.mpad) for _ in 1:ntasks]
 
-_left_workspace(S::HadamardSketch{T}, n::Integer, ntasks::Int) where {T} =
-    HadamardWorkspace{T}(_hadamard_xs(S, ntasks), Matrix{T}(undef, S.m, 1))
-_right_workspace(S::HadamardSketch{T}, p::Integer, ntasks::Int) where {T} =
-    HadamardWorkspace{T}(_hadamard_xs(S, ntasks), Matrix{T}(undef, S.m, clamp(Int(p), 1, 16)))
+_left_workspace(S::HadamardSketch, ::Type{W}, n::Integer, ntasks::Int) where {W} =
+    HadamardWorkspace{W}(_hadamard_xs(S, W, ntasks), Matrix{W}(undef, S.m, 1))
+_right_workspace(S::HadamardSketch, ::Type{W}, p::Integer, ntasks::Int) where {W} =
+    HadamardWorkspace{W}(_hadamard_xs(S, W, ntasks), Matrix{W}(undef, S.m, clamp(Int(p), 1, 16)))
 
 # A HadamardSketch needs scratch: NoWorkspace is a mistake here, not a request to allocate.
 _sketch_left!(B, S::HadamardSketch, A, ws::NoWorkspace, α, β) = _workspace_mismatch(S, ws)
@@ -335,8 +335,9 @@ _hadamard_scale(S::HadamardSketch{T}, α) where {T} = inv(sqrt(real(T)(S.d))) * 
 _hadamard_work(S::HadamardSketch) = S.mpad * max(1, trailing_zeros(S.mpad))
 
 # Left: tasks take ranges of columns of A, each with its own transform vector.
-function _sketch_left!(B, S::HadamardSketch{T}, A, ws::HadamardWorkspace{T}, α, β) where {T}
+function _sketch_left!(B, S::HadamardSketch, A, ws::HadamardWorkspace{W}, α, β) where {W}
     _check_left(B, S, A)
+    eltype(A) === W || _workspace_mismatch(S, ws)
     _check_workspace(S, ws)
     nt = min(length(ws.xs), _ntasks(_hadamard_work(S) * size(A, 2)))
     return _hadamard_left!(B, S, A, ws, α, β, nt)
@@ -349,13 +350,14 @@ end
 # performance cores share). Both give bitwise the same result.
 const _HADAMARD_CACHE_BUDGET = 8 << 20   # bytes
 
-_cols_in_parallel(S::HadamardSketch{T}, ntasks::Int) where {T} =
-    ntasks * S.mpad * sizeof(T) <= _HADAMARD_CACHE_BUDGET
+# W: the data's element type, that of the transform vectors.
+_cols_in_parallel(S::HadamardSketch, ::Type{W}, ntasks::Int) where {W} =
+    ntasks * S.mpad * sizeof(W) <= _HADAMARD_CACHE_BUDGET
 
 function _hadamard_left!(B, S::HadamardSketch, A, ws::HadamardWorkspace, α, β, ntasks::Int)
     _scale!(B, β)
     v = _hadamard_scale(S, α)
-    if ntasks == 1 || _cols_in_parallel(S, ntasks)
+    if ntasks == 1 || _cols_in_parallel(S, eltype(B), ntasks)
         _foreach_chunk(axes(A, 2), ntasks) do cols, t
             xt = ws.xs[t]      # not `x`: that name is local to the function too, and would be shared
             for c in cols
@@ -377,10 +379,11 @@ end
 
 # Right: per block of rows of A, tasks first copy ranges of columns of A into the shared buffer,
 # then transform ranges of the block's rows, each with its own transform vector.
-function _sketch_right!(B, A, Sa::AdjointSketch{T,<:HadamardSketch{T}}, ws::HadamardWorkspace{T},
-                        α, β) where {T}
+function _sketch_right!(B, A, Sa::AdjointSketch{<:Any,<:HadamardSketch}, ws::HadamardWorkspace{W},
+                        α, β) where {W}
     S = Sa.parent
     _check_right(B, A, S)
+    eltype(A) === W || _workspace_mismatch(S, ws)
     _check_workspace(S, ws)
     nt = min(length(ws.xs), _ntasks(_hadamard_work(S) * size(A, 1)))
     return _hadamard_right!(B, A, S, ws, α, β, nt)
@@ -395,7 +398,7 @@ function _hadamard_right!(B, A, S::HadamardSketch, ws::HadamardWorkspace, α, β
         _foreach_chunk(1:S.m, ntasks; align = _ROW_TILE) do js, _
             _copy_rows!(X, S, A, r0, w, js)
         end
-        if ntasks == 1 || _cols_in_parallel(S, ntasks)
+        if ntasks == 1 || _cols_in_parallel(S, eltype(B), ntasks)
             _foreach_chunk(1:w, ntasks) do is, t
                 xt = ws.xs[t]  # not `x`: that name is local to the function too, and would be shared
                 for i in is
